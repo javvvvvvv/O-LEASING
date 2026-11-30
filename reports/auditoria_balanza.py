@@ -118,6 +118,318 @@ def obtener_catalogo_cuentas_empresa(db_path):
     return cat
 
 
+def _contrato_desde_nombre(nombre):
+    """Replica la columna H/F del Excel 'Anexos del Catalogo 413':
+    toma el numero de contrato del NOMBRE de la cuenta (p.ej. 'CONTRATO N.326-02')
+    y lo normaliza a (master 4 digitos, anexo 4 digitos)."""
+    m = re.search(r'(\d{1,4})\s*-\s*(\d{1,4})\s*$', str(nombre or '').strip())
+    if not m:
+        return None
+    return m.group(1).zfill(4), m.group(2).zfill(4)
+
+
+def _contrato_desde_codigo(cuenta):
+    """Replica la columna G del Excel: contrato tomado del CODIGO de la cuenta
+    (403-01-00-CLIENTE-MASTER-ANEXO -> master 4 digitos, anexo 4 digitos)."""
+    partes = str(cuenta or '').strip().split('-')
+    if len(partes) >= 6 and partes[4].isdigit() and partes[5].isdigit():
+        return partes[4].zfill(4), partes[5].zfill(4)
+    return None
+
+
+def generar_reclasificacion_413(df_balanza, cuentas_origen=('403', '404', '408'),
+                                prefijo_destino='413-00-00'):
+    """
+    Automatiza el Excel 'Anexos del Catalogo 413'.
+
+    Deja en cero las cuentas 403 (Renta), 404 (Gastos de Administracion) y
+    408 (Geolocalizacion) enviando su saldo acreedor, contrato por contrato,
+    a la cuenta 413 del mismo contrato, en una poliza nueva:
+
+      - ABONO EN ROJO (importe negativo) a la subcuenta 403/404/408
+        (columna E del Excel: =-C)
+      - ABONO NORMAL a la subcuenta 413 del contrato
+        (columna K del Excel: =-E)
+
+    Cuenta destino (columna J del Excel):
+        413-00-00 + master(4) + anexo(4) + '00'
+        ej. 'CONTRATO N.326-02' -> 413-00-00-0326-0002-00
+
+    Solo se toman las subcuentas de contrato (las de detalle); los renglones
+    acumulativos de mayor y de cliente (segmento master = '0000') se omiten
+    para no duplicar importes.
+
+    Igual que la columna I (=EXACT(G,H)) del Excel, se valida que el contrato
+    del nombre coincida con el del codigo; si no coincide se marca para
+    revision (se usa el del nombre, como hace el Excel).
+
+    Retorna (df_poliza, resumen).
+    """
+    NOMBRES_CTA = {
+        '403': 'Renta',
+        '404': 'Gastos de Administración',
+        '408': 'Geolocalización',
+    }
+    cols_salida = ['Cuenta', 'CuentaFmt', 'Descripcion', 'Cargo', 'Abono', 'Concepto',
+                   'CuentaOrigen', 'NombreOrigen', 'Saldo', 'CuentaMayorOrigen',
+                   'CuentaDestino', 'IDContrato', 'Validacion', 'Tipo']
+    if df_balanza is None or df_balanza.empty:
+        return pd.DataFrame(columns=cols_salida), {}
+
+    cuentas_413_balanza = set(
+        c for c in df_balanza['cuenta'].astype(str).str.strip()
+        if c.startswith(prefijo_destino + '-') and not c.endswith('-0000-0000-00')
+    )
+
+    df_fuente = df_balanza[df_balanza['cuenta_mayor'].isin(cuentas_origen)].copy()
+
+    def _saldo(rw):
+        return round(float(rw.get('s_act_a', 0) or 0) - float(rw.get('s_act_d', 0) or 0), 2)
+
+    # Detectar renglones acumulativos de contrato: cuenta con anexo '00' cuyas
+    # subcuentas hijas (mismo prefijo) suman exactamente su saldo. Ocurre cuando
+    # en el catálogo el contrato quedó como cuenta padre (p.ej. 0443-0504-00 con
+    # hija 0443-0504-04). Si no se omiten, el saldo se duplicaría.
+    _prefijos = {}
+    for _, rw in df_fuente.iterrows():
+        p = str(rw['cuenta']).strip().split('-')
+        if len(p) >= 6 and p[5] != '00':
+            k = '-'.join(p[:5])
+            _prefijos[k] = round(_prefijos.get(k, 0.0) + _saldo(rw), 2)
+
+    filas = []
+    resumen = {}
+
+    for _, row in df_fuente.iterrows():
+        cta_origen = str(row['cuenta']).strip()
+        partes = cta_origen.split('-')
+        # Omitir renglones acumulativos (mayor / subcuenta / cliente)
+        if len(partes) < 6 or partes[4] == '0000':
+            continue
+
+        saldo = _saldo(row)
+        if abs(saldo) < 0.01:
+            continue
+        if partes[5] == '00':
+            suma_hijas = _prefijos.get('-'.join(partes[:5]))
+            if suma_hijas is not None and abs(suma_hijas - saldo) < 0.01:
+                continue
+
+        nombre_origen = str(row.get('nombre', '')).strip()
+        cta_mayor = str(row['cuenta_mayor']).strip()
+
+        por_nombre = _contrato_desde_nombre(nombre_origen)
+        por_codigo = _contrato_desde_codigo(cta_origen)
+        contrato = por_nombre or por_codigo
+        if contrato is None:
+            validacion = 'SIN CONTRATO - revisar'
+            cta_destino = f"{prefijo_destino}-0000-0000-00"
+            id_contrato = ''
+        else:
+            id_contrato = f"{contrato[0]}-{contrato[1]}"
+            cta_destino = f"{prefijo_destino}-{contrato[0]}-{contrato[1]}-00"
+            if por_nombre and por_codigo and por_nombre != por_codigo:
+                validacion = (f"REVISAR: nombre {por_nombre[0]}-{por_nombre[1]} "
+                              f"vs código {por_codigo[0]}-{por_codigo[1]}")
+            elif cuentas_413_balanza and cta_destino not in cuentas_413_balanza:
+                validacion = 'OK (413 no aparece en balanza, verificar alta)'
+            else:
+                validacion = 'OK'
+
+        nombre_cta_mayor = NOMBRES_CTA.get(cta_mayor, cta_mayor)
+        contrato_txt = id_contrato or 'SIN-CONTRATO'
+        concepto = f"Reclasif {cta_mayor} a 413 {contrato_txt}"
+
+        base = {
+            'Concepto': concepto,
+            'CuentaOrigen': cta_origen,
+            'NombreOrigen': nombre_origen,
+            'Saldo': saldo,
+            'CuentaMayorOrigen': cta_mayor,
+            'CuentaDestino': cta_destino,
+            'IDContrato': id_contrato,
+            'Validacion': validacion,
+        }
+        # 1) Abono en rojo a la cuenta origen (deja el saldo en cero)
+        filas.append({**base,
+                      'Cuenta': cta_origen.replace('-', ''),
+                      'CuentaFmt': cta_origen,
+                      'Descripcion': f"{nombre_cta_mayor.upper()} {nombre_origen}",
+                      'Cargo': 0.0,
+                      'Abono': -saldo,
+                      'Tipo': 'Abono en rojo'})
+        # 2) Abono normal a la 413 del contrato
+        filas.append({**base,
+                      'Cuenta': cta_destino.replace('-', ''),
+                      'CuentaFmt': cta_destino,
+                      'Descripcion': f"CANCELACIÓN DE CAPITAL CONTRATO N.{contrato_txt}",
+                      'Cargo': 0.0,
+                      'Abono': saldo,
+                      'Tipo': 'Abono'})
+
+        r = resumen.setdefault(cta_mayor, {'nombre': nombre_cta_mayor, 'total': 0.0,
+                                           'num_cuentas': 0, 'revisar': 0})
+        r['total'] = round(r['total'] + saldo, 2)
+        r['num_cuentas'] += 1
+        if not validacion.startswith('OK'):
+            r['revisar'] += 1
+
+    # Control: saldo de la cuenta de mayor/subcuenta en la balanza vs lo reclasificado
+    for cta_m, info in resumen.items():
+        control = 0.0
+        encontrado = False
+        for _, rw in df_fuente[df_fuente['cuenta_mayor'] == cta_m].iterrows():
+            p = str(rw['cuenta']).strip().split('-')
+            if len(p) >= 6 and p[1] != '00' and p[2] == '00' and p[3] == '0000':
+                control += _saldo(rw)
+                encontrado = True
+        info['saldo_balanza'] = round(control, 2) if encontrado else None
+        info['diferencia'] = round(info['total'] - control, 2) if encontrado else None
+    if not cuentas_413_balanza:
+        for info in resumen.values():
+            info['sin_413_en_balanza'] = True
+
+    return pd.DataFrame(filas, columns=cols_salida), resumen
+
+
+def generar_excel_reclasificacion_413(df_poliza, resumen, fecha_str, empresa=''):
+    """
+    Genera un libro Excel institucional con la poliza de reclasificacion
+    de las cuentas 403/404/408 a la 413, con formato O-Leasing.
+    Retorna un BytesIO listo para descarga.
+    """
+    import io
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'Poliza_Reclasificacion_413'
+
+    # --- Encabezado ---
+    _insertar_logo_si_existe(ws, "A1")
+    ws.merge_cells('C1:H1')
+    ws['C1'] = empresa or 'LEASY ARRENDAMIENTOS S.A. DE C.V.'
+    ws['C1'].font = FONT_BRAND
+    ws['C1'].alignment = Alignment(horizontal='left', vertical='center')
+
+    ws.merge_cells('C2:H2')
+    ws['C2'] = f'Póliza de Reclasificación de Ingresos Operativos a Cuenta 413 - {fecha_str}'
+    ws['C2'].font = FONT_SUBTITLE
+
+    ws.merge_cells('C3:H3')
+    ws['C3'] = 'Generado automáticamente por O-Leasing (Auditoría de Balanza Contpaqi)'
+    ws['C3'].font = FONT_META
+
+    # --- Resumen por cuenta mayor ---
+    r = 5
+    ws.cell(r, 1, 'Resumen de Reclasificación').font = FONT_SEC_TITLE
+    r += 1
+    headers_res = ['Cuenta Mayor', 'Descripción', 'Subcuentas', 'Total a Reclasificar']
+    for ci, h in enumerate(headers_res, 1):
+        c = ws.cell(r, ci, h)
+        c.font = FONT_HDR
+        c.fill = FILL_ORANGE
+        c.alignment = Alignment(horizontal='center')
+        c.border = BORDER_THIN
+    r += 1
+    total_global = 0.0
+    for cta_m in sorted(resumen.keys()):
+        info = resumen[cta_m]
+        ws.cell(r, 1, cta_m).font = FONT_BODY
+        ws.cell(r, 2, info['nombre']).font = FONT_BODY
+        ws.cell(r, 3, info['num_cuentas']).font = FONT_BODY
+        ws.cell(r, 3).alignment = Alignment(horizontal='center')
+        ws.cell(r, 4, info['total']).font = FONT_BODY
+        ws.cell(r, 4).number_format = FMT_CURRENCY
+        for ci in range(1, 5):
+            ws.cell(r, ci).border = BORDER_THIN
+        total_global += info['total']
+        r += 1
+    # Total row
+    ws.cell(r, 1, 'TOTAL').font = FONT_TOT
+    ws.cell(r, 4, total_global).font = FONT_TOT
+    ws.cell(r, 4).number_format = FMT_CURRENCY
+    for ci in range(1, 5):
+        ws.cell(r, ci).border = BORDER_TOT
+        ws.cell(r, ci).fill = FILL_TOT
+
+    # --- Detalle de movimientos ---
+    FMT_ROJO = '$#,##0.00;[Red]-$#,##0.00;"-"'
+    r += 2
+    ws.cell(r, 1, 'Detalle de Movimientos de la Póliza (abono en rojo a 403/404/408, abono normal a 413)').font = FONT_SEC_TITLE
+    r += 1
+    headers_det = ['#', 'Cuenta', 'Descripción', 'Movimiento', 'Abono', 'Concepto', 'Contrato', 'Validación']
+    for ci, h in enumerate(headers_det, 1):
+        c = ws.cell(r, ci, h)
+        c.font = FONT_HDR
+        c.fill = FILL_ORANGE
+        c.alignment = Alignment(horizontal='center')
+        c.border = BORDER_THIN
+    r += 1
+    tot_abono = 0.0
+    if not df_poliza.empty:
+        for idx, (_, row) in enumerate(df_poliza.iterrows(), 1):
+            ws.cell(r, 1, idx).font = FONT_BODY
+            ws.cell(r, 1).alignment = Alignment(horizontal='center')
+            ws.cell(r, 2, row['CuentaFmt']).font = FONT_BODY
+            ws.cell(r, 3, row['Descripcion']).font = FONT_BODY
+            ws.cell(r, 4, row.get('Tipo', '')).font = FONT_BODY
+            ws.cell(r, 5, row['Abono']).font = FONT_BODY
+            ws.cell(r, 5).number_format = FMT_ROJO
+            ws.cell(r, 6, row['Concepto']).font = FONT_BODY
+            ws.cell(r, 7, row.get('IDContrato', '')).font = FONT_BODY
+            val = str(row.get('Validacion', ''))
+            ws.cell(r, 8, val).font = FONT_BODY if val.startswith('OK') else Font(name="Calibri", size=9, bold=True, color="C00000")
+            for ci in range(1, 9):
+                ws.cell(r, ci).border = BORDER_THIN
+            tot_abono += row['Abono']
+            r += 1
+    # Total row (debe ser $0.00: rojo + normal se compensan)
+    ws.cell(r, 3, 'NETO DE LA PÓLIZA (debe ser cero)').font = FONT_TOT
+    ws.cell(r, 5, round(tot_abono, 2)).font = FONT_TOT
+    ws.cell(r, 5).number_format = FMT_ROJO
+    for ci in range(1, 9):
+        ws.cell(r, ci).border = BORDER_TOT
+        ws.cell(r, ci).fill = FILL_TOT
+
+    # Ajustar anchos
+    for col, w in zip('ABCDEFGH', [6, 26, 46, 15, 18, 30, 13, 40]):
+        ws.column_dimensions[col].width = w
+
+    # --- Hoja con el mismo layout que el Excel 'Anexos del Catalogo 413' ---
+    ws2 = wb.create_sheet('Anexos del Catalogo')
+    enc = ['Cuenta', 'Nombre', 'Acreedor', 'SUSTITUIR', 'Abono', 'Contrato', 'CTA ', 'NAME',
+           'DIFERENCIA', 'Cuenta 413', 'Abono', 'Contrato']
+    for ci, h in enumerate(enc, 1):
+        c = ws2.cell(1, ci, h)
+        c.font = FONT_HDR
+        c.fill = FILL_ORANGE
+        c.border = BORDER_THIN
+        c.alignment = Alignment(horizontal='center')
+    origen = df_poliza[df_poliza['Tipo'] == 'Abono en rojo'] if not df_poliza.empty else df_poliza
+    rr = 2
+    for _, row in origen.iterrows():
+        cta = row['CuentaOrigen']
+        nom = row['NombreOrigen']
+        cont = row.get('IDContrato', '')
+        vals = [cta, nom, row['Saldo'], cta.replace('-', ''), -row['Saldo'], cont,
+                cta[-6:], nom[-6:], row.get('Validacion', '').startswith('OK') or
+                'no aparece' in row.get('Validacion', ''),
+                row['CuentaDestino'].replace('-', ''), row['Saldo'], cont]
+        for ci, v in enumerate(vals, 1):
+            c = ws2.cell(rr, ci, v)
+            c.font = FONT_BODY
+            c.border = BORDER_THIN
+        for ci in (3, 5, 11):
+            ws2.cell(rr, ci).number_format = FMT_ROJO
+        rr += 1
+    for col, w in zip('ABCDEFGHIJKL', [24, 30, 16, 22, 16, 12, 9, 9, 12, 22, 16, 12]):
+        ws2.column_dimensions[col].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
 def extraer_rubro_catalogo(cta_str):
     """Extrae los primeros dos bloques de la cuenta (ej. '115-00')."""
     if not cta_str:
@@ -1475,13 +1787,18 @@ def render_auditoria_balanza(db_path=None):
 
     st.markdown("---")
 
-    tab_censo, tab_difs, tab_concil, tab_ingresos, tab_lr, tab_liq = st.tabs([
+    # Pre-calcular reclasificacion 413 para contar movimientos en el tab
+    df_reclas_413, resumen_reclas_413 = generar_reclasificacion_413(df_bal_inicial)
+    n_reclas_413 = len(df_reclas_413) // 2 if not df_reclas_413.empty else 0
+
+    tab_censo, tab_difs, tab_concil, tab_ingresos, tab_lr, tab_liq, tab_reclas = st.tabs([
         f"1. Censo y Resumen Ejecutivo [{n_activos}]",
         f"2. Análisis de Diferencias y Causas [{n_con_difs}]",
         f"3. Contratos Conciliados al 100% [{n_censo_conciliados}]",
         f"4. Conciliación de Ingresos YTD [{n_activos}]",
         f"5. Cartera en Lenta Recuperación (115-99) [{len(tablas['df_lenta_recuperacion'])}]",
-        f"6. Contratos Liquidados [{len(tablas['df_concil_liquidados'])}]"
+        f"6. Contratos Liquidados [{len(tablas['df_concil_liquidados'])}]",
+        f"7. Reclasificación 403/404/408 -> 413 [{n_reclas_413}]"
     ])
 
     with tab_censo:
@@ -1582,3 +1899,167 @@ def render_auditoria_balanza(db_path=None):
             'total_liq': '${:,.2f}',
         }
         st.dataframe(df_show_liq.style.format(fmt_liq), use_container_width=True, height=450)
+
+    # =========================================================================
+    # TAB 7 — RECLASIFICACIÓN AUTOMÁTICA 403/404/408 -> 413
+    # =========================================================================
+    with tab_reclas:
+        st.markdown("#### Reclasificación Automática de Ingresos Operativos a Cuenta 413")
+        st.caption(
+            "Genera automáticamente la póliza que deja en cero las cuentas de ingreso operativo "
+            "(403-Renta, 404-Gastos de Administración, 408-Geolocalización) y reclasifica su saldo "
+            "a la cuenta 413-Cancelación de Capital del contrato correspondiente. "
+            "Equivale al proceso manual del Excel 'Anexos del Catálogo 413' pero de forma automática."
+        )
+
+        if df_reclas_413.empty:
+            st.info(
+                "No se encontraron subcuentas con saldo acreedor en las cuentas 403, 404 u 408 "
+                "en la balanza cargada. No hay movimientos que reclasificar."
+            )
+        else:
+            # --- Métricas ejecutivas ---
+            total_reclas = sum(v['total'] for v in resumen_reclas_413.values())
+            n_contratos_afectados = df_reclas_413[df_reclas_413['IDContrato'] != '']['IDContrato'].nunique()
+            n_movimientos = len(df_reclas_413)
+
+            n_revisar = sum(v.get('revisar', 0) for v in resumen_reclas_413.values())
+            kr1, kr2, kr3, kr4, kr5 = st.columns(5)
+            kr1.metric("Total a Reclasificar", f"${total_reclas:,.2f}")
+            kr2.metric("Subcuentas Origen", f"{n_reclas_413}")
+            kr3.metric("Contratos Afectados", f"{n_contratos_afectados}")
+            kr4.metric("Movimientos en Póliza", f"{n_movimientos}")
+            kr5.metric("Para Revisar", f"{n_revisar}")
+            if n_revisar:
+                st.warning(
+                    f"{n_revisar} subcuenta(s) tienen el contrato del nombre distinto al del código de cuenta "
+                    "(equivale a FALSE en la columna DIFERENCIA del Excel). Se usó el contrato del nombre; "
+                    "revisa la columna Validación antes de importar."
+                )
+
+            # --- Resumen por cuenta mayor ---
+            st.markdown("##### Desglose por Cuenta Mayor de Origen")
+            rows_res = []
+            for cta_m in sorted(resumen_reclas_413.keys()):
+                info = resumen_reclas_413[cta_m]
+                rows_res.append({
+                    'Cuenta Mayor': cta_m,
+                    'Concepto': info['nombre'],
+                    'Subcuentas': info['num_cuentas'],
+                    'Total a Reclasificar': info['total'],
+                    'Saldo en Balanza': info.get('saldo_balanza'),
+                    'Diferencia': info.get('diferencia'),
+                })
+            df_res_show = pd.DataFrame(rows_res)
+            fmt_res = {'Total a Reclasificar': '${:,.2f}', 'Saldo en Balanza': '${:,.2f}', 'Diferencia': '${:,.2f}'}
+            st.dataframe(df_res_show.style.format(fmt_res, na_rep='-'), use_container_width=True, hide_index=True)
+            difs = [v.get('diferencia') for v in resumen_reclas_413.values() if v.get('diferencia') is not None]
+            if difs and all(abs(d) < 0.01 for d in difs):
+                st.success("Control: lo reclasificado coincide al centavo con el saldo de cada cuenta en la balanza; las tres cuentas quedarán en cero.")
+            elif difs:
+                st.warning("Control: hay diferencia entre lo reclasificado y el saldo de la cuenta en la balanza. Revisa subcuentas sin contrato o acumulativas.")
+            if any(v.get('sin_413_en_balanza') for v in resumen_reclas_413.values()):
+                st.info(
+                    "La balanza no muestra subcuentas 413-00-00 por contrato (Contpaqi solo lista cuentas con saldo o movimiento). "
+                    "Antes de importar el TXT confirma que estas subcuentas 413 estén dadas de alta en el catálogo."
+                )
+
+            # --- Tabla detallada de movimientos ---
+            st.markdown("##### Movimientos de la Póliza de Reclasificación")
+            st.caption(
+                "Cada subcuenta genera dos movimientos: ABONO EN ROJO (importe negativo) a la 403/404/408, "
+                "que la deja en cero, y ABONO normal a la 413 del mismo contrato."
+            )
+
+            solo_revisar = st.checkbox("Mostrar solo subcuentas para revisar", key="chk_reclas_revisar")
+            df_show_reclas = df_reclas_413[[
+                'CuentaFmt', 'Descripcion', 'Tipo', 'Abono', 'IDContrato', 'Validacion'
+            ]].copy()
+            if solo_revisar:
+                df_show_reclas = df_show_reclas[~df_reclas_413['Validacion'].str.startswith('OK')]
+            df_show_reclas.columns = ['Cuenta', 'Descripción', 'Movimiento', 'Abono', 'Contrato', 'Validación']
+
+            def _rojo(v):
+                return 'color: #D32F2F; font-weight: 600' if isinstance(v, (int, float)) and v < 0 else ''
+
+            st.dataframe(
+                df_show_reclas.style.format({'Abono': '${:,.2f}'}).map(_rojo, subset=['Abono']),
+                use_container_width=True, height=450
+            )
+
+            # --- Verificación de cuadre (abonos en rojo + abonos normales = 0) ---
+            tot_rojo = df_reclas_413.loc[df_reclas_413['Tipo'] == 'Abono en rojo', 'Abono'].sum()
+            tot_413 = df_reclas_413.loc[df_reclas_413['Tipo'] == 'Abono', 'Abono'].sum()
+            dif_cuadre = round(tot_rojo + tot_413, 2)
+            if abs(dif_cuadre) < 0.01:
+                st.success(
+                    f"Póliza cuadrada: abonos en rojo 403/404/408 ${tot_rojo:,.2f} + abonos 413 ${tot_413:,.2f} = $0.00"
+                )
+            else:
+                st.warning(f"Descuadre en la póliza: diferencia ${dif_cuadre:+,.2f}")
+
+            st.markdown("---")
+
+            cp1, cp2, _cp3 = st.columns([1, 1, 2])
+            with cp1:
+                fecha_pol_reclas = st.date_input("Fecha de la póliza:", value=fecha_balanza, key="dt_pol_reclas_413")
+            with cp2:
+                num_pol_reclas = st.number_input("Número de póliza (Diario):", min_value=1, value=1, step=1, key="num_pol_reclas_413")
+
+            # --- Descargas ---
+            col_dl_r1, col_dl_r2, col_dl_r3 = st.columns(3)
+
+            with col_dl_r1:
+                # Excel institucional
+                buf_excel = generar_excel_reclasificacion_413(
+                    df_reclas_413, resumen_reclas_413,
+                    fecha_str=fecha_corte_sis_str,
+                    empresa=meta_inicial.get('empresa', '')
+                )
+                y_r, m_r = fecha_corte_sis_str.split('-')[:2]
+                fname_excel = f"Poliza_Reclasificacion_413_{m_r}_{y_r}.xlsx"
+                st.download_button(
+                    label="Descargar Excel de Reclasificación",
+                    data=buf_excel.getvalue(),
+                    file_name=fname_excel,
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    use_container_width=True,
+                    key="btn_dl_reclas_xlsx"
+                )
+
+            with col_dl_r2:
+                # TXT Contpaqi
+                from core.contpaqi import poliza_txt_contpaqi
+                df_para_txt = df_reclas_413[['Cuenta', 'Descripcion', 'Cargo', 'Abono', 'Concepto']].copy()
+                try:
+                    txt_bytes = poliza_txt_contpaqi(
+                        df_para_txt,
+                        tipo_poliza="RECLASIFICACION 403/404/408 A 413",
+                        fecha_poliza=fecha_pol_reclas.strftime("%Y-%m-%d"),
+                        numero_poliza=int(num_pol_reclas)
+                    )
+                    fname_txt = f"Poliza_Reclasificacion_413_{m_r}_{y_r}.txt"
+                    st.download_button(
+                        label="Descargar TXT Contpaqi",
+                        data=txt_bytes,
+                        file_name=fname_txt,
+                        mime="text/plain",
+                        use_container_width=True,
+                        key="btn_dl_reclas_txt"
+                    )
+                except Exception as e_txt:
+                    st.error(f"Error al generar TXT Contpaqi: {e_txt}")
+
+            with col_dl_r3:
+                # CSV simple
+                csv_data = df_reclas_413[['CuentaFmt', 'Descripcion', 'Tipo', 'Abono', 'IDContrato', 'Validacion']].to_csv(index=False).encode('utf-8-sig')
+                fname_csv = f"Poliza_Reclasificacion_413_{m_r}_{y_r}.csv"
+                st.download_button(
+                    label="Descargar CSV",
+                    data=csv_data,
+                    file_name=fname_csv,
+                    mime="text/csv",
+                    use_container_width=True,
+                    key="btn_dl_reclas_csv"
+                )
