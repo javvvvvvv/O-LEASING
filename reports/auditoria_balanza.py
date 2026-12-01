@@ -737,19 +737,23 @@ def generar_reclasificacion_119(df_balanza, modo='cargo', prefijo_origen='400-01
 
 def generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza=None,
                                    incluir_413=True, incluir_420=True, incluir_400=True,
-                                   tolerancia=0.10, excluir_contratos=None):
+                                   tolerancia=0.10, excluir_contratos=None,
+                                   contratos_juridico=None, contratos_siniestro=None):
     """
     Genera la poliza de ajuste para diferencias en ingresos YTD
     (413-00 Intereses, 420-01 Comision de Apertura, 400-01-04 Valor Residual)
-    mandando la diferencia contra la cuenta 119-02 de cada contrato.
+    mandando la diferencia contra:
+      - 115-99-01-MMMM-AAAA-00 si el contrato esta en Juridico
+      - 115-99-02-MMMM-AAAA-00 si el contrato esta en Siniestro / Robo
+      - 119-02-00-MMMM-AAAA-00 para el resto de los contratos activos
 
     Regla contable (dif = balanza - sistema):
       - Si falta ingreso en balanza (dif < 0):
-          CARGO a 119-02-00-MMMM-AAAA-00 (reconoce devengo no facturado)
+          CARGO a la contrapartida (119-02 / 115-99-01 / 115-99-02)
           ABONO a 413 / 420-01 / 400-01-04 del contrato (completa el ingreso)
       - Si sobra ingreso en balanza (dif > 0):
           CARGO a 413 / 420-01 / 400-01-04 del contrato (disminuye excedente)
-          ABONO a 119-02-00-MMMM-AAAA-00 (contrapartida del ajuste)
+          ABONO a la contrapartida (119-02 / 115-99-01 / 115-99-02)
 
     Retorna dict: poliza, resumen, cuentas_destino.
     """
@@ -759,6 +763,8 @@ def generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza=None,
 
     existentes = (set(df_balanza['cuenta'].astype(str).str.strip())
                   if df_balanza is not None and not df_balanza.empty else set())
+    jur_set = {str(c).strip() for c in (contratos_juridico or []) if c}
+    sin_set = {str(c).strip() for c in (contratos_siniestro or []) if c}
 
     conceptos = []
     if incluir_413:
@@ -778,7 +784,22 @@ def generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza=None,
             continue
         cli = str(row.get('cliente', '') or '').strip()
         nom_c = f"{cid} {cli}"[:50] if cli else f"CONTRATO {cid}"
-        cta_119 = f"119-02-00-{cid}-00"
+
+        if cid in jur_set:
+            cta_contra = f"115-99-01-{cid}-00"
+            pref_contra = '115-99-01'
+            etq_contra = '115-99-01 Jurídico'
+            desc_contra = f"JURÍDICO 115-99-01 {nom_c}"
+        elif cid in sin_set:
+            cta_contra = f"115-99-02-{cid}-00"
+            pref_contra = '115-99-02'
+            etq_contra = '115-99-02 Siniestro'
+            desc_contra = f"SINIESTRO 115-99-02 {nom_c}"
+        else:
+            cta_contra = f"119-02-00-{cid}-00"
+            pref_contra = '119-02'
+            etq_contra = '119-02'
+            desc_contra = f"DEVENGADO NO FACTURADO {nom_c}"
 
         for clave, pref, nombre_lbl, col_dif in conceptos:
             dif = round(float(row.get(col_dif, 0) or 0), 2)
@@ -787,47 +808,48 @@ def generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza=None,
             monto = round(abs(dif), 2)
             cta_ing = f"{pref}-{cid}-00"
             val_ing = 'OK' if (not existentes or cta_ing in existentes) else 'CREAR CUENTA'
-            val_119 = 'OK' if (not existentes or cta_119 in existentes) else 'CREAR CUENTA'
+            val_contra = 'OK' if (not existentes or cta_contra in existentes) else 'CREAR CUENTA'
 
             base = {
-                'Concepto': f"Ajuste {clave} vs 119-02 {cid}",
+                'Concepto': f"Ajuste {clave} vs {pref_contra} {cid}",
                 'CuentaOrigen': cta_ing,
                 'NombreOrigen': nom_c,
                 'Saldo': monto,
                 'CuentaMayorOrigen': clave,
-                'CuentaDestino': cta_119,
+                'CuentaDestino': cta_contra,
                 'IDContrato': cid,
             }
 
             if dif < 0:
-                # Falta ingreso en balanza -> CARGO 119-02, ABONO ingreso
-                filas.append({**base, 'Cuenta': cta_119.replace('-', ''), 'CuentaFmt': cta_119,
-                              'Descripcion': f"DEVENGADO NO FACTURADO {nom_c}",
+                # Falta ingreso en balanza -> CARGO contrapartida, ABONO ingreso
+                filas.append({**base, 'Cuenta': cta_contra.replace('-', ''), 'CuentaFmt': cta_contra,
+                              'Descripcion': desc_contra,
                               'Cargo': monto, 'Abono': 0.0, 'Tipo': 'Cargo',
-                              'Accion': 'CARGO a 119-02 (reconoce devengo faltante)',
-                              'Validacion': val_119})
+                              'Accion': f'CARGO a {etq_contra} (reconoce devengo faltante)',
+                              'Validacion': val_contra})
                 filas.append({**base, 'Cuenta': cta_ing.replace('-', ''), 'CuentaFmt': cta_ing,
                               'Descripcion': f"{nombre_lbl.upper()} {nom_c}",
                               'Cargo': 0.0, 'Abono': monto, 'Tipo': 'Abono',
                               'Accion': f'ABONO a {clave} (completa ingreso devengado)',
                               'Validacion': val_ing})
             else:
-                # Sobra ingreso en balanza -> CARGO ingreso, ABONO 119-02
+                # Sobra ingreso en balanza -> CARGO ingreso, ABONO contrapartida
                 filas.append({**base, 'Cuenta': cta_ing.replace('-', ''), 'CuentaFmt': cta_ing,
                               'Descripcion': f"{nombre_lbl.upper()} {nom_c}",
                               'Cargo': monto, 'Abono': 0.0, 'Tipo': 'Cargo',
                               'Accion': f'CARGO a {clave} (disminuye ingreso excedente)',
                               'Validacion': val_ing})
-                filas.append({**base, 'Cuenta': cta_119.replace('-', ''), 'CuentaFmt': cta_119,
-                              'Descripcion': f"DEVENGADO NO FACTURADO {nom_c}",
+                filas.append({**base, 'Cuenta': cta_contra.replace('-', ''), 'CuentaFmt': cta_contra,
+                              'Descripcion': desc_contra,
                               'Cargo': 0.0, 'Abono': monto, 'Tipo': 'Abono',
-                              'Accion': 'ABONO a 119-02 (contrapartida ajuste ingreso)',
-                              'Validacion': val_119})
+                              'Accion': f'ABONO a {etq_contra} (contrapartida ajuste ingreso)',
+                              'Validacion': val_contra})
 
             cuentas_destino.append({'CuentaDestino': cta_ing, 'IDContrato': cid, 'NombreOrigen': nom_c, 'PrefSub': clave})
-            cuentas_destino.append({'CuentaDestino': cta_119, 'IDContrato': cid, 'NombreOrigen': nom_c, 'PrefSub': '119-02'})
+            cuentas_destino.append({'CuentaDestino': cta_contra, 'IDContrato': cid, 'NombreOrigen': nom_c, 'PrefSub': pref_contra})
 
-            r_info = resumen.setdefault(clave, {'nombre': f"{nombre_lbl} vs 119-02", 'total': 0.0, 'num_cuentas': 0})
+            r_key = f"{clave} vs {pref_contra}"
+            r_info = resumen.setdefault(r_key, {'nombre': f"{nombre_lbl} vs {etq_contra}", 'total': 0.0, 'num_cuentas': 0})
             r_info['total'] = round(r_info['total'] + monto, 2)
             r_info['num_cuentas'] += 1
 
@@ -1254,18 +1276,23 @@ def generar_alta_cuentas_unificada(df_balanza, db_path=None, df_auditoria_nif=No
         ))
 
     if df_auditoria_nif is not None and not df_auditoria_nif.empty:
-        res_ing = generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza, excluir_contratos=excl_especiales)
+        res_ing = generar_ajuste_ingresos_119_02(
+            df_auditoria_nif, df_balanza,
+            contratos_juridico=contratos_jur, contratos_siniestro=contratos_sin
+        )
         res_cplp = generar_reclasificacion_cp_lp_activo(df_auditoria_nif, df_balanza, excluir_contratos=excl_especiales)
 
         meta_pref = {
-            '413-00':    ('413 (Tab 4)',       'H', '401.38', 'Acreedora', '413'),
-            '420-01':    ('420-01 (Tab 4)',    'H', '401.38', 'Acreedora', '420'),
-            '400-01-04': ('400-01-04 (Tab 4)', 'H', '401.38', 'Acreedora', '400_04'),
-            '119-02':    ('119-02 (Tab 4)',    'A', '121.01', 'Deudora',   '119_02'),
-            '115-00':    ('115-00 CP (Tab 3)', 'A', '105.01', 'Deudora',   'activo_cplp'),
-            '125-00':    ('125-00 LP (Tab 3)', 'A', '105.01', 'Deudora',   'activo_cplp'),
-            '114-01':    ('114-01 CP (Tab 3)', 'A', '105.01', 'Deudora',   'activo_cplp'),
-            '126-00':    ('126-00 LP (Tab 3)', 'A', '105.01', 'Deudora',   'activo_cplp'),
+            '413-00':    ('413 (Tab 4)',              'H', '401.38', 'Acreedora', '413'),
+            '420-01':    ('420-01 (Tab 4)',           'H', '401.38', 'Acreedora', '420'),
+            '400-01-04': ('400-01-04 (Tab 4)',        'H', '401.38', 'Acreedora', '400_04'),
+            '119-02':    ('119-02 (Tab 4)',           'A', '121.01', 'Deudora',   '119_02'),
+            '115-99-01': ('115-99-01 Jurídico (Tab 4)', 'A', '105.01', 'Deudora', 'activo_cplp'),
+            '115-99-02': ('115-99-02 Siniestro (Tab 4)', 'A', '105.01', 'Deudora', 'activo_cplp'),
+            '115-00':    ('115-00 CP (Tab 3)',        'A', '105.01', 'Deudora',   'activo_cplp'),
+            '125-00':    ('125-00 LP (Tab 3)',        'A', '105.01', 'Deudora',   'activo_cplp'),
+            '114-01':    ('114-01 CP (Tab 3)',        'A', '105.01', 'Deudora',   'activo_cplp'),
+            '126-00':    ('126-00 LP (Tab 3)',        'A', '105.01', 'Deudora',   'activo_cplp'),
         }
         por_pref = {}
         for rec in res_ing.get('cuentas_destino', []) + res_cplp.get('cuentas_destino', []):
@@ -3166,12 +3193,13 @@ def render_auditoria_balanza(db_path=None):
         }
         st.dataframe(tablas['df_concil_ingresos'].style.format(fmt_ing), use_container_width=True, height=480)
 
-        # --- Póliza de Ajuste de Ingresos (413, 420-01, 400-01-04) contra 119-02 ---
+        # --- Póliza de Ajuste de Ingresos (413, 420-01, 400-01-04) contra 119-02 / 115-99 ---
         st.markdown("---")
-        st.markdown("#### Póliza de Ajuste de Diferencias en Ingresos contra 119-02")
+        st.markdown("#### Póliza de Ajuste de Diferencias en Ingresos contra `119-02` (y `115-99` en Jurídico / Siniestro)")
         st.caption(
             "Envía la diferencia YTD de cada contrato en 413-00 (Intereses), 420-01 (Comisión de Apertura) y "
-            "400-01-04 (Valor Residual) contra la cuenta 119-02-00-MMMM-AAAA-00 del mismo contrato."
+            "400-01-04 (Valor Residual) contra 119-02-00 (contratos normales), 115-99-01 (contratos en Jurídico) "
+            "o 115-99-02 (contratos en Siniestro/Robo)."
         )
         ci_1, ci_2, ci_3, ci_4 = st.columns([1, 1, 1, 1])
         with ci_1:
@@ -3185,34 +3213,36 @@ def render_auditoria_balanza(db_path=None):
 
         st.markdown(
             "**Qué se carga y qué se abona:** "
-            "cuando **falta ingreso en balanza** (`Balanza < Sistema`), se **CARGA** a `119-02` del contrato y se **ABONA** a la cuenta de ingreso (`413-00`, `420-01` o `400-01-04`); "
-            "cuando **sobra ingreso en balanza** (`Balanza > Sistema`), se **CARGA** a la cuenta de ingreso y se **ABONA** a `119-02` del contrato."
+            "cuando **falta ingreso en balanza** (`Balanza < Sistema`), se **CARGA** a la contrapartida (`119-02` normal, `115-99-01` Jurídico o `115-99-02` Siniestro) y se **ABONA** a la cuenta de ingreso (`413-00`, `420-01` o `400-01-04`); "
+            "cuando **sobra ingreso en balanza** (`Balanza > Sistema`), se **CARGA** a la cuenta de ingreso y se **ABONA** a la contrapartida correspondiente (`119-02` / `115-99-01` / `115-99-02`)."
         )
         res_ing_aj = generar_ajuste_ingresos_119_02(
             tablas['df_auditoria_nif'], df_bal_inicial,
             incluir_413=inc_413_aj, incluir_420=inc_420_aj, incluir_400=inc_400_aj,
-            tolerancia=float(tol_ing_aj), excluir_contratos=contratos_especiales_excl
+            tolerancia=float(tol_ing_aj),
+            contratos_juridico=contratos_jur_detectados,
+            contratos_siniestro=contratos_sin_detectados
         )
         df_ing_aj = res_ing_aj['poliza']
         if df_ing_aj.empty:
-            st.success("Todos los ingresos seleccionados están conciliados dentro de la tolerancia; no hay ajustes contra 119-02.")
+            st.success("Todos los ingresos seleccionados están conciliados dentro de la tolerancia; no hay ajustes pendientes.")
         else:
             tot_ing_aj = round(df_ing_aj['Cargo'].sum(), 2)
             mi_1, mi_2, mi_3 = st.columns(3)
-            mi_1.metric("Ajustes de Ingreso vs 119-02", f"{len(df_ing_aj) // 2}")
+            mi_1.metric("Ajustes de Ingreso vs 119-02 / 115-99", f"{len(df_ing_aj) // 2}")
             mi_2.metric("Contratos Afectados", f"{df_ing_aj['IDContrato'].nunique()}")
             mi_3.metric("Total Movimientos (Cargo = Abono)", f"${tot_ing_aj:,.2f}")
 
             _mostrar_movimientos_poliza(st, df_ing_aj, False)
             st.markdown("---")
             ley_ing = [
-                'Falta ingreso en balanza (Balanza < Sistema): CARGO a 119-02-00 del contrato y ABONO a 413-00 / 420-01 / 400-01-04.',
-                'Sobra ingreso en balanza (Balanza > Sistema): CARGO a 413-00 / 420-01 / 400-01-04 y ABONO a 119-02-00 del contrato.'
+                'Falta ingreso en balanza (Balanza < Sistema): CARGO a 119-02 (normal) / 115-99-01 (Jurídico) / 115-99-02 (Siniestro) y ABONO a 413-00 / 420-01 / 400-01-04.',
+                'Sobra ingreso en balanza (Balanza > Sistema): CARGO a 413-00 / 420-01 / 400-01-04 y ABONO a 119-02 / 115-99-01 / 115-99-02.'
             ]
             _descargas_poliza(
                 st, df_ing_aj, res_ing_aj['resumen'], fecha_balanza, meta_inicial.get('empresa', ''),
-                fecha_corte_sis_str, "Poliza_Ajuste_Ingresos_vs_119_02",
-                "Póliza de Ajuste de Ingresos (413, 420-01, 400-01-04) vs 119-02", "AJUSTE INGRESOS VS 119-02",
+                fecha_corte_sis_str, "Poliza_Ajuste_Ingresos_vs_119_02_y_115_99",
+                "Póliza de Ajuste de Ingresos (413, 420-01, 400-01-04) vs 119-02 / 115-99", "AJUSTE INGRESOS VS 119-02 Y 115-99",
                 ley_ing, key="ing_119_02"
             )
 
