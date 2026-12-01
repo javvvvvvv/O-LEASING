@@ -321,27 +321,75 @@ COLS_RECLAS = ['Cuenta', 'CuentaFmt', 'Descripcion', 'Cargo', 'Abono', 'Concepto
                'CuentaOrigen', 'NombreOrigen', 'Saldo', 'CuentaMayorOrigen',
                'CuentaDestino', 'IDContrato', 'Validacion', 'Tipo', 'Accion']
 COLS_CUENTAS_NUEVAS = ['Codigo', 'CodigoSinGuiones', 'Nombre', 'CuentaPadre', 'Naturaleza', 'Afectable', 'Contrato']
+COLS_ALTA_UNIFICADA = [
+    'Origen', 'Codigo', 'CodigoSinGuiones', 'Nombre', 'CuentaPadre', 'PadreSinGuiones',
+    'Plazo', 'Naturaleza', 'TipoTxt', 'AgrupSAT', 'Afectable', 'Contrato', 'EnBalanza'
+]
+_PLAZOS_INGRESO = (12, 24, 36, 48)
 
 
-def _cuentas_nuevas_desde_poliza(df_poliza, df_balanza, cuenta_padre, naturaleza='Acreedora'):
-    """Extrae las cuentas destino de `df_poliza` que no existen en `df_balanza`."""
+def obtener_mapa_contratos_db(db_path=None):
+    """Retorna {ID_Contrato: {'cliente': str, 'plazo': int|None}} desde leasing.db."""
+    ruta = db_path or _obtener_db_path()
+    mapa = {}
+    if not ruta or not os.path.exists(ruta):
+        return mapa
+    conn = sqlite3.connect(ruta)
+    try:
+        cur = conn.execute("SELECT ID_Contrato, Cliente, Plazo FROM contratos")
+        for cid, cli, plz in cur.fetchall():
+            try:
+                p_int = int(plz) if plz is not None else None
+            except (ValueError, TypeError):
+                p_int = None
+            mapa[str(cid).strip()] = {
+                'cliente': str(cli or '').strip(),
+                'plazo': p_int,
+            }
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return mapa
+
+
+def cuenta_padre_por_plazo(prefijo_sub, plazo):
+    """Para cuentas de ingresos (413-00 y 420-01), separa la cuenta padre por
+    plazo (12, 24, 36 o 48 meses) igual que el catalogo Contpaqi; otros plazos o
+    cuentas que no son de ingresos (p.ej. 119-00) usan la base -00."""
+    if prefijo_sub in ('413-00', '420-01') and plazo in _PLAZOS_INGRESO:
+        return f"{prefijo_sub}-{plazo:02d}-0000-0000-00"
+    return f"{prefijo_sub}-00-0000-0000-00"
+
+
+def _cuentas_nuevas_desde_poliza(df_poliza, df_balanza, cuenta_padre, naturaleza='Acreedora', db_path=None):
+    """Extrae las cuentas destino de `df_poliza` que no existen en `df_balanza`.
+    Si `cuenta_padre` es '413-00-...' o '420-01-...', resuelve el padre por plazo."""
     if df_poliza is None or df_poliza.empty:
         return pd.DataFrame(columns=COLS_CUENTAS_NUEVAS)
     existentes = set(df_balanza['cuenta'].astype(str).str.strip()) if df_balanza is not None and not df_balanza.empty else set()
+    pref_sub = '-'.join(str(cuenta_padre).split('-')[:2])
+    mapa_db = obtener_mapa_contratos_db(db_path) if pref_sub in ('413-00', '420-01') else {}
     nuevas = {}
     for _, row in df_poliza.iloc[::2].iterrows():
         cta_dest = str(row.get('CuentaDestino', '')).strip()
         if not cta_dest or cta_dest.endswith('-0000-0000-00') or cta_dest in existentes or cta_dest in nuevas:
             continue
-        nom = str(row.get('NombreOrigen', '')).strip() or f"CONTRATO N.{row.get('IDContrato', '')}"
+        cid = str(row.get('IDContrato', '') or '').strip()
+        info_c = mapa_db.get(cid, {})
+        plz = info_c.get('plazo')
+        cli = info_c.get('cliente', '')
+        nom = (f"{cid} {cli}"[:50] if (cid and cli) else
+               (str(row.get('NombreOrigen', '')).strip() or f"CONTRATO N.{cid}"))
+        padre = cuenta_padre_por_plazo(pref_sub, plz) if pref_sub in ('413-00', '420-01') else cuenta_padre
         nuevas[cta_dest] = {
             'Codigo': cta_dest,
             'CodigoSinGuiones': cta_dest.replace('-', ''),
             'Nombre': nom,
-            'CuentaPadre': cuenta_padre,
+            'CuentaPadre': padre,
             'Naturaleza': naturaleza,
             'Afectable': 'SI',
-            'Contrato': row.get('IDContrato', ''),
+            'Contrato': cid,
         }
     return pd.DataFrame(list(nuevas.values()), columns=COLS_CUENTAS_NUEVAS)
 
@@ -367,12 +415,14 @@ def generar_reclasificacion_420(df_balanza, modo='cargo', rubro='420-01',
     """
     vacio = {'poliza': pd.DataFrame(columns=COLS_RECLAS), 'resumen': {},
              'nuevas': pd.DataFrame(columns=COLS_CUENTAS_NUEVAS), 'correctas': 0,
-             'sin_contrato': pd.DataFrame(columns=['Cuenta', 'Nombre', 'Saldo'])}
+             'sin_contrato': pd.DataFrame(columns=['Cuenta', 'Nombre', 'Saldo']),
+             'todas_destino': []}
     if df_balanza is None or df_balanza.empty:
         return vacio
 
     existentes = set(df_balanza['cuenta'].astype(str).str.strip())
     df_fuente = df_balanza[df_balanza['rubro'] == rubro].copy()
+    mapa_db = obtener_mapa_contratos_db()
 
     def _saldo(rw):
         return round(float(rw.get('s_act_a', 0) or 0) - float(rw.get('s_act_d', 0) or 0), 2)
@@ -384,7 +434,7 @@ def generar_reclasificacion_420(df_balanza, modo='cargo', rubro='420-01',
             k = '-'.join(p[:5])
             _hijas[k] = round(_hijas.get(k, 0.0) + _saldo(rw), 2)
 
-    filas, nuevas, sin_contrato = [], {}, []
+    filas, nuevas, sin_contrato, todas_destino = [], {}, [], []
     correctas = 0
     total = 0.0
     n_mov = 0
@@ -411,12 +461,14 @@ def generar_reclasificacion_420(df_balanza, modo='cargo', rubro='420-01',
         if contrato is None:
             if partes[5] == '00' and partes[3] != '0000' and partes[4] != '0000':
                 correctas += 1  # el código ya respeta el formato MMMM-AAAA-00
+                todas_destino.append({'CuentaDestino': cta_origen, 'IDContrato': f"{partes[3]}-{partes[4]}", 'NombreOrigen': nombre})
                 continue
             sin_contrato.append({'Cuenta': cta_origen, 'Nombre': nombre, 'Saldo': saldo})
             continue
 
         id_contrato = f"{contrato[0]}-{contrato[1]}"
         cta_destino = f"{prefijo_destino}-{contrato[0]}-{contrato[1]}-00"
+        todas_destino.append({'CuentaDestino': cta_destino, 'IDContrato': id_contrato, 'NombreOrigen': nombre})
         if cta_destino == cta_origen:
             correctas += 1
             continue
@@ -438,10 +490,14 @@ def generar_reclasificacion_420(df_balanza, modo='cargo', rubro='420-01',
         total = round(total + saldo, 2)
         n_mov += 1
         if validacion != 'OK' and cta_destino not in nuevas:
+            info_c = mapa_db.get(id_contrato, {})
+            plz = info_c.get('plazo')
+            cli = info_c.get('cliente', '')
+            nom_c = f"{id_contrato} {cli}"[:50] if cli else nombre
             nuevas[cta_destino] = {'Codigo': cta_destino,
                                    'CodigoSinGuiones': cta_destino.replace('-', ''),
-                                   'Nombre': nombre,
-                                   'CuentaPadre': f"{prefijo_destino}-0000-0000-00",
+                                   'Nombre': nom_c,
+                                   'CuentaPadre': cuenta_padre_por_plazo('420-01', plz),
                                    'Naturaleza': 'Acreedora', 'Afectable': 'SI',
                                    'Contrato': id_contrato}
 
@@ -455,7 +511,8 @@ def generar_reclasificacion_420(df_balanza, modo='cargo', rubro='420-01',
     return {'poliza': pd.DataFrame(filas, columns=COLS_RECLAS), 'resumen': resumen,
             'nuevas': pd.DataFrame(list(nuevas.values()), columns=COLS_CUENTAS_NUEVAS),
             'correctas': correctas,
-            'sin_contrato': pd.DataFrame(sin_contrato, columns=['Cuenta', 'Nombre', 'Saldo'])}
+            'sin_contrato': pd.DataFrame(sin_contrato, columns=['Cuenta', 'Nombre', 'Saldo']),
+            'todas_destino': todas_destino}
 
 
 def generar_reclasificacion_119(df_balanza, modo='cargo', prefijo_origen='400-01-01',
@@ -584,6 +641,163 @@ def generar_reclasificacion_119(df_balanza, modo='cargo', prefijo_origen='400-01
             'nuevas': pd.DataFrame(list(nuevas.values()), columns=COLS_CUENTAS_NUEVAS),
             'sin_detalle': False, 'saldo_general': saldo_general,
             'sin_contrato': pd.DataFrame(sin_contrato, columns=['Cuenta', 'Nombre', 'Saldo'])}
+
+
+def generar_alta_cuentas_unificada(df_balanza, db_path=None):
+    """
+    Reune EN UNA SOLA TANDA todas las cuentas destino de las 3 pestanas:
+      - Pestana 7: 413-00-00-MMMM-AAAA-00 (ingresos, padre separado por plazo)
+      - Pestana 8: 420-01-00-MMMM-AAAA-00 (ingresos, padre separado por plazo)
+      - Pestana 9: 119-00-00-MMMM-AAAA-00 (anticipos, padre unico 119-00-00)
+
+    Incluye TODAS las cuentas destino aunque ya aparezcan en la balanza o en
+    Contpaqi, para evitar errores o faltantes al importar en una sola carga.
+
+    Para ingresos (413 y 420-01), consulta `leasing.db` y asigna la cuenta padre
+    del plazo contractual (12, 24, 36 o 48 meses; otros plazos o sin contrato en
+    BD usan la cuenta base -00). Para 119-00 usa siempre 119-00-00-0000-0000-00.
+
+    Retorna dict: cuentas (DataFrame COLS_ALTA_UNIFICADA), padres (DataFrame),
+                  conteo ({'413': n, '420': n, '119': n, 'total': n}).
+    """
+    if df_balanza is None or df_balanza.empty:
+        return {
+            'cuentas': pd.DataFrame(columns=COLS_ALTA_UNIFICADA),
+            'padres': pd.DataFrame(columns=COLS_ALTA_UNIFICADA),
+            'conteo': {'413': 0, '420': 0, '119': 0, 'total': 0},
+        }
+
+    existentes = set(df_balanza['cuenta'].astype(str).str.strip())
+    mapa_db = obtener_mapa_contratos_db(db_path)
+
+    df_413, _ = generar_reclasificacion_413(df_balanza)
+    res_420 = generar_reclasificacion_420(df_balanza)
+    res_119 = generar_reclasificacion_119(df_balanza)
+
+    # Extraer tuplas (origen_label, pref_sub, tipo_txt, agrup_sat, naturaleza, registros)
+    fuentes = []
+    if not df_413.empty:
+        fuentes.append((
+            '413 (Tab 7)', '413-00', 'H', '401.38', 'Acreedora',
+            df_413.iloc[::2][['CuentaDestino', 'IDContrato', 'NombreOrigen']].to_dict('records')
+        ))
+    if res_420.get('todas_destino'):
+        fuentes.append((
+            '420-01 (Tab 8)', '420-01', 'H', '401.38', 'Acreedora',
+            res_420['todas_destino']
+        ))
+    if not res_119['poliza'].empty:
+        fuentes.append((
+            '119-00 (Tab 9)', '119-00', 'A', '121.01', 'Acreedora',
+            res_119['poliza'].iloc[::2][['CuentaDestino', 'IDContrato', 'NombreOrigen']].to_dict('records')
+        ))
+
+    cuentas_map = {}
+    conteo = {'413': 0, '420': 0, '119': 0}
+
+    for origen_lbl, pref_sub, tipo_txt, agrup_sat, naturaleza, recs in fuentes:
+        key_c = '413' if pref_sub == '413-00' else ('420' if pref_sub == '420-01' else '119')
+        for r in recs:
+            cta = str(r.get('CuentaDestino', '')).strip()
+            if not cta or cta.endswith('-0000-0000-00') or cta in cuentas_map:
+                continue
+            cid = str(r.get('IDContrato', '') or '').strip()
+            info_c = mapa_db.get(cid, {})
+            plz = info_c.get('plazo')
+            cli = info_c.get('cliente', '')
+            nom = (f"{cid} {cli}"[:50] if (cid and cli) else
+                   (str(r.get('NombreOrigen', '') or '').strip() or f"CONTRATO N.{cid}"))
+            padre = cuenta_padre_por_plazo(pref_sub, plz)
+            plazo_lbl = (f"{plz} meses" if plz in _PLAZOS_INGRESO
+                         else (f"{plz} m (Base)" if plz else "Base / Sin BD")) if pref_sub in ('413-00', '420-01') else "No aplica"
+
+            cuentas_map[cta] = {
+                'Origen': origen_lbl,
+                'Codigo': cta,
+                'CodigoSinGuiones': cta.replace('-', ''),
+                'Nombre': nom,
+                'CuentaPadre': padre,
+                'PadreSinGuiones': padre.replace('-', ''),
+                'Plazo': plazo_lbl,
+                'Naturaleza': naturaleza,
+                'TipoTxt': tipo_txt,
+                'AgrupSAT': agrup_sat,
+                'Afectable': 'SI',
+                'Contrato': cid,
+                'EnBalanza': 'Ya en balanza' if cta in existentes else 'No en balanza',
+            }
+            conteo[key_c] += 1
+
+    df_cuentas = pd.DataFrame(list(cuentas_map.values()), columns=COLS_ALTA_UNIFICADA)
+    if not df_cuentas.empty:
+        df_cuentas = df_cuentas.sort_values(['PadreSinGuiones', 'CodigoSinGuiones']).reset_index(drop=True)
+
+    # Cuentas acumuladoras por plazo efectivamente usadas (para incluir opcionalmente arriba)
+    padres_rows = []
+    if not df_cuentas.empty:
+        usados = set(df_cuentas['CuentaPadre'])
+        for pref_sub, padre_raiz in [('413-00', '413-00-00-0000-0000-00'), ('420-01', '420-01-00-0000-0000-00')]:
+            for plz in _PLAZOS_INGRESO:
+                cp = f"{pref_sub}-{plz:02d}-0000-0000-00"
+                if cp in usados:
+                    padres_rows.append({
+                        'Origen': f"Acumuladora {pref_sub}",
+                        'Codigo': cp,
+                        'CodigoSinGuiones': cp.replace('-', ''),
+                        'Nombre': f"Contratos a {plz} meses",
+                        'CuentaPadre': padre_raiz,
+                        'PadreSinGuiones': padre_raiz.replace('-', ''),
+                        'Plazo': f"{plz} meses",
+                        'Naturaleza': 'Acreedora',
+                        'TipoTxt': 'H',
+                        'AgrupSAT': '401.38',
+                        'Afectable': 'NO (Acumuladora)',
+                        'Contrato': '',
+                        'EnBalanza': 'Ya en balanza' if cp in existentes else 'No en balanza',
+                    })
+    df_padres = pd.DataFrame(padres_rows, columns=COLS_ALTA_UNIFICADA)
+    conteo['total'] = len(df_cuentas)
+    return {'cuentas': df_cuentas, 'padres': df_padres, 'conteo': conteo}
+
+
+def _linea_cuenta_contpaqi(codigo17, nombre, padre17, tipo, fecha_aaaammdd, agrup_sat, cta_mayor='2'):
+    """Genera un renglon de 228 caracteres identico al TXT exportado por Contpaqi
+    (verificado caracter por caracter contra 'cuentas octubre nif.txt')."""
+    return (
+        "C  "
+        + str(codigo17 or "")[:17].ljust(31)
+        + str(nombre or "")[:100].ljust(102)
+        + str(padre17 or "")[:17].ljust(31)
+        + f"{tipo} 0 {cta_mayor} 0 {fecha_aaaammdd} 11    1    0 0    0  0 "
+        + str(agrup_sat or "0")[:21].ljust(21)
+    )
+
+
+def catalogo_txt_contpaqi(df_cuentas, fecha_alta=None, df_padres=None) -> bytes:
+    """Arma el archivo TXT de importacion de catalogo a Contpaqi Contabilidad
+    siguiendo exactamente la estructura de 'cuentas octubre nif.txt'
+    (encabezado F + renglones C de 228 bytes, CRLF, Latin-1)."""
+    if fecha_alta is None:
+        fecha_str = datetime.date.today().strftime("%Y%m%d")
+    elif hasattr(fecha_alta, "strftime"):
+        fecha_str = fecha_alta.strftime("%Y%m%d")
+    else:
+        fecha_str = str(fecha_alta).replace("-", "")[:8]
+
+    lineas = ["F  10100000000000000              "]
+    if df_padres is not None and not df_padres.empty:
+        for _, r in df_padres.iterrows():
+            lineas.append(_linea_cuenta_contpaqi(
+                r['CodigoSinGuiones'], r['Nombre'], r['PadreSinGuiones'],
+                r.get('TipoTxt', 'H'), fecha_str, r.get('AgrupSAT', '401.38'), cta_mayor='2'
+            ))
+    if df_cuentas is not None and not df_cuentas.empty:
+        for _, r in df_cuentas.iterrows():
+            lineas.append(_linea_cuenta_contpaqi(
+                r['CodigoSinGuiones'], r['Nombre'], r['PadreSinGuiones'],
+                r.get('TipoTxt', 'H'), fecha_str, r.get('AgrupSAT', '401.38'), cta_mayor='2'
+            ))
+    return ("\r\n".join(lineas) + "\r\n").encode("latin-1", errors="replace")
 
 
 def generar_excel_reclasificacion(df_poliza, resumen, fecha_str, empresa='', titulo='',
@@ -1992,9 +2206,10 @@ def generar_excel_auditoria_balanza(excel_balanza_path, output_excel_path=None, 
 # INTERFAZ STREAMLIT
 # =============================================================================
 
-def generar_excel_alta_cuentas(df_nuevas, titulo, empresa=''):
-    """Formato de alta de cuentas destino (las que no existen en la balanza/catalogo).
-    Hoja unica con codigo, nombre, cuenta padre, naturaleza y si es afectable."""
+def generar_excel_alta_cuentas(df_nuevas, titulo, empresa='', df_padres=None):
+    """Formato de alta de cuentas destino.
+    Soporta tanto el esquema simple (COLS_CUENTAS_NUEVAS) como el catalogo
+    unificado de las 3 pestanas (COLS_ALTA_UNIFICADA, separado por plazo)."""
     import io
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -2003,20 +2218,34 @@ def generar_excel_alta_cuentas(df_nuevas, titulo, empresa=''):
     ws['A1'].font = FONT_BRAND
     ws['A2'] = titulo
     ws['A2'].font = FONT_SUBTITLE
-    cols_h = ['Código', 'Código sin guiones', 'Nombre', 'Cuenta padre', 'Naturaleza', 'Afectable', 'Contrato']
+
+    es_unificado = 'Origen' in df_nuevas.columns and 'TipoTxt' in df_nuevas.columns
+    if es_unificado:
+        df_all = pd.concat([df_padres, df_nuevas], ignore_index=True) if (df_padres is not None and not df_padres.empty) else df_nuevas
+        cols_k = COLS_ALTA_UNIFICADA
+        cols_h = ['Origen', 'Código', 'Código sin guiones', 'Nombre', 'Cuenta padre',
+                  'Padre sin guiones', 'Plazo', 'Naturaleza', 'Tipo TXT', 'Agrup. SAT',
+                  'Afectable', 'Contrato', 'En Balanza']
+        widths = [18, 24, 20, 42, 24, 20, 14, 12, 10, 12, 16, 13, 15]
+    else:
+        df_all = df_nuevas
+        cols_k = COLS_CUENTAS_NUEVAS
+        cols_h = ['Código', 'Código sin guiones', 'Nombre', 'Cuenta padre', 'Naturaleza', 'Afectable', 'Contrato']
+        widths = [26, 22, 42, 26, 14, 11, 13]
+
     for ci, h in enumerate(cols_h, 1):
         c = ws.cell(4, ci, h)
         c.font = FONT_HDR
         c.fill = FILL_ORANGE
         c.border = BORDER_THIN
         c.alignment = Alignment(horizontal='center')
-    for ri, (_, nr) in enumerate(df_nuevas.iterrows(), 5):
-        for ci, k in enumerate(COLS_CUENTAS_NUEVAS, 1):
-            c = ws.cell(ri, ci, nr[k])
+    for ri, (_, nr) in enumerate(df_all.iterrows(), 5):
+        for ci, k in enumerate(cols_k, 1):
+            c = ws.cell(ri, ci, nr.get(k, ''))
             c.font = FONT_BODY
             c.border = BORDER_THIN
-    for col, w in zip('ABCDEFG', [26, 22, 40, 26, 14, 11, 13]):
-        ws.column_dimensions[col].width = w
+    for idx_c, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(idx_c)].width = w
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
@@ -2215,8 +2444,10 @@ def render_auditoria_balanza(db_path=None):
 
     n_420 = len(generar_reclasificacion_420(df_bal_inicial)['poliza']) // 2
     n_119 = len(generar_reclasificacion_119(df_bal_inicial)['poliza']) // 2
+    alta_unificada = generar_alta_cuentas_unificada(df_bal_inicial, db_path=db_path)
+    n_alta_total = alta_unificada['conteo']['total']
 
-    tab_censo, tab_difs, tab_concil, tab_ingresos, tab_lr, tab_liq, tab_reclas, tab_420, tab_119 = st.tabs([
+    tab_censo, tab_difs, tab_concil, tab_ingresos, tab_lr, tab_liq, tab_reclas, tab_420, tab_119, tab_alta = st.tabs([
         f"1. Censo y Resumen Ejecutivo [{n_activos}]",
         f"2. Análisis de Diferencias y Causas [{n_con_difs}]",
         f"3. Contratos Conciliados al 100% [{n_censo_conciliados}]",
@@ -2225,7 +2456,8 @@ def render_auditoria_balanza(db_path=None):
         f"6. Contratos Liquidados [{len(tablas['df_concil_liquidados'])}]",
         f"7. Reclasificación 403/404/408 -> 413 [{n_reclas_413}]",
         f"8. Corrección Contrato 420-01 [{n_420}]",
-        f"9. Anticipo 400-01-01 a 119-00 [{n_119}]"
+        f"9. Anticipo 400-01-01 a 119-00 [{n_119}]",
+        f"10. Alta Cuentas Contpaqi [{n_alta_total}]"
     ])
 
     with tab_censo:
@@ -2404,7 +2636,7 @@ def render_auditoria_balanza(db_path=None):
                 st.success("Control: lo reclasificado coincide al centavo con el saldo de cada cuenta en la balanza; las tres cuentas quedarán en cero.")
             elif difs:
                 st.warning("Control: hay diferencia entre lo reclasificado y el saldo de la cuenta en la balanza. Revisa subcuentas sin contrato o acumulativas.")
-            nuevas_413 = _cuentas_nuevas_desde_poliza(df_reclas_413, df_bal_inicial, '413-00-00-0000-0000-00', 'Acreedora')
+            nuevas_413 = _cuentas_nuevas_desde_poliza(df_reclas_413, df_bal_inicial, '413-00-00-0000-0000-00', 'Acreedora', db_path=db_path)
             if not nuevas_413.empty:
                 st.info(
                     f"{len(nuevas_413)} subcuenta(s) 413-00-00 no aparecen en la balanza (Contpaqi solo lista cuentas con saldo o movimiento). "
@@ -2590,3 +2822,90 @@ def render_auditoria_balanza(db_path=None):
                 "Póliza de Reclasificación de Anticipo 400-01-01 a 119-00", "RECLASIFICACION ANTICIPO A 119",
                 ley_119, key="119", df_nuevas=res_119['nuevas']
             )
+
+    # =========================================================================
+    # TAB 10 — ALTA MASIVA EN CONTPAQI (LAS 3 PESTAÑAS EN UNA SOLA TANDA)
+    # =========================================================================
+    with tab_alta:
+        st.markdown("#### Alta de Cuentas en Contpaqi (3 pestañas en una sola tanda)")
+        st.caption(
+            "Reúne en un solo TXT de Contpaqi (misma estructura fija de 'cuentas octubre nif.txt') todas las cuentas "
+            "destino de las pestañas 7 (413-00), 8 (420-01) y 9 (119-00), incluyendo las que ya estén creadas para evitar "
+            "errores o faltantes. En ingresos (413 y 420-01) la cuenta padre va separada por plazo (12, 24, 36 o 48 meses)."
+        )
+
+        df_alta = alta_unificada['cuentas']
+        df_padres_alta = alta_unificada['padres']
+        cnt_alta = alta_unificada['conteo']
+
+        if df_alta.empty:
+            st.info("No hay cuentas destino en las pestañas 7, 8 o 9 para exportar.")
+        else:
+            ka1, ka2, ka3, ka4 = st.columns(4)
+            ka1.metric("Total cuentas (3 pestañas)", f"{cnt_alta['total']}")
+            ka2.metric("413-00 (Pestaña 7)", f"{cnt_alta['413']}")
+            ka3.metric("420-01 (Pestaña 8)", f"{cnt_alta['420']}")
+            ka4.metric("119-00 (Pestaña 9)", f"{cnt_alta['119']}")
+
+            st.markdown("##### Distribución por Cuenta Padre / Plazo")
+            resumen_padres = (
+                df_alta.groupby(['Origen', 'CuentaPadre', 'Plazo'], as_index=False)['Codigo']
+                .count()
+                .rename(columns={'Codigo': 'Cuentas', 'CuentaPadre': 'Cuenta Padre'})
+            )
+            st.dataframe(resumen_padres, use_container_width=True, hide_index=True)
+
+            ca1, ca2, ca3 = st.columns([2, 1, 1])
+            with ca1:
+                incluir_padres = st.checkbox(
+                    "Incluir cuentas acumuladoras por plazo (413-00-12..48 y 420-01-12..48)",
+                    value=True, key="chk_alta_padres",
+                    help="Garantiza que las cuentas padre por plazo existan antes de cargar las subcuentas de contrato."
+                )
+            with ca2:
+                fecha_alta_txt = st.date_input("Fecha de alta en catálogo:", value=fecha_balanza, key="dt_alta_cat_txt")
+            with ca3:
+                filtro_orig = st.selectbox(
+                    "Filtrar vista:",
+                    ["Todas (3 pestañas)", "413 (Tab 7)", "420-01 (Tab 8)", "119-00 (Tab 9)"],
+                    key="sel_alta_origen"
+                )
+
+            df_alta_show = df_alta if filtro_orig == "Todas (3 pestañas)" else df_alta[df_alta['Origen'] == filtro_orig]
+            st.dataframe(
+                df_alta_show[['Origen', 'Codigo', 'Nombre', 'CuentaPadre', 'Plazo', 'TipoTxt', 'AgrupSAT', 'EnBalanza']],
+                use_container_width=True, height=430
+            )
+
+            st.markdown("---")
+            y_a, m_a = fecha_corte_sis_str.split('-')[:2]
+            padres_export = df_padres_alta if incluir_padres else None
+            txt_cat_bytes = catalogo_txt_contpaqi(df_alta, fecha_alta=fecha_alta_txt, df_padres=padres_export)
+            n_lines_txt = len(df_alta) + (len(df_padres_alta) if incluir_padres else 0)
+
+            da1, da2 = st.columns(2)
+            with da1:
+                st.download_button(
+                    label=f"Descargar TXT Contpaqi Catálogo ({n_lines_txt} cuentas)",
+                    data=txt_cat_bytes,
+                    file_name=f"Alta_Cuentas_Contpaqi_{m_a}_{y_a}.txt",
+                    mime="text/plain",
+                    type="primary",
+                    use_container_width=True,
+                    key="btn_dl_alta_unif_txt"
+                )
+            with da2:
+                buf_alta_xlsx = generar_excel_alta_cuentas(
+                    df_alta,
+                    "Catálogo unificado de alta (413, 420-01 y 119-00)",
+                    meta_inicial.get('empresa', ''),
+                    df_padres=padres_export
+                )
+                st.download_button(
+                    label="Descargar Excel Catálogo Unificado",
+                    data=buf_alta_xlsx.getvalue(),
+                    file_name=f"Alta_Cuentas_Contpaqi_{m_a}_{y_a}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                    key="btn_dl_alta_unif_xlsx"
+                )
