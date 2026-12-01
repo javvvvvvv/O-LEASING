@@ -357,7 +357,9 @@ def cuenta_padre_por_plazo(prefijo_sub, plazo):
     """Para cuentas de ingresos (413-00, 420-01 y 400-01-04), separa la cuenta
     padre por plazo (12, 24, 36 o 48 meses) igual que el catalogo Contpaqi;
     otros plazos o cuentas que no son de ingresos (p.ej. 119-00, 119-02,
-    115-00, 125-00, 114-01, 126-00) usan su cuenta base -00."""
+    115-00, 125-00, 114-01, 126-00, 115-99-01) usan su cuenta base."""
+    if prefijo_sub == '115-99-01':
+        return "115-99-01-0000-0000-00"
     if prefijo_sub == '400-01-04':
         if plazo in _PLAZOS_INGRESO:
             return f"400-01-{plazo:02d}-0000-0000-00"
@@ -365,6 +367,47 @@ def cuenta_padre_por_plazo(prefijo_sub, plazo):
     if prefijo_sub in ('413-00', '420-01') and plazo in _PLAZOS_INGRESO:
         return f"{prefijo_sub}-{plazo:02d}-0000-0000-00"
     return f"{prefijo_sub}-00-0000-0000-00"
+
+
+def obtener_contratos_juridico(df_balanza=None, db_path=None):
+    """Detecta todos los ID_Contrato en estatus Juridico combinando:
+      1) eventos_especiales (Tipo_Evento contiene 'JURID')
+      2) contratos (Nivel_Morosidad >= 4 o Estatus/Motivo_Excl_Poliza contiene 'JURID')
+      3) subcuentas 115-99-01 ya existentes en la balanza.
+    Retorna lista ordenada de IDs (ej. ['0487-0001', '0593-0002'])."""
+    jur = set()
+    ruta = db_path or _obtener_db_path()
+    if ruta and os.path.exists(ruta):
+        conn = sqlite3.connect(ruta)
+        try:
+            for (cid,) in conn.execute(
+                "SELECT ID_Contrato FROM contratos "
+                "WHERE COALESCE(Nivel_Morosidad, 0) >= 4 "
+                "OR UPPER(COALESCE(Estatus, '')) LIKE '%JURID%' "
+                "OR UPPER(COALESCE(Motivo_Excl_Poliza, '')) LIKE '%JURID%'"
+            ).fetchall():
+                if cid:
+                    jur.add(str(cid).strip())
+        except Exception:
+            pass
+        try:
+            for (cid,) in conn.execute(
+                "SELECT ID_Contrato FROM eventos_especiales WHERE UPPER(COALESCE(Tipo_Evento, '')) LIKE '%JURID%'"
+            ).fetchall():
+                if cid:
+                    jur.add(str(cid).strip())
+        except Exception:
+            pass
+        finally:
+            conn.close()
+
+    if df_balanza is not None and not df_balanza.empty:
+        sub = df_balanza[df_balanza['cuenta'].astype(str).str.strip().str.startswith('115-99-01-')]
+        for _, r in sub.iterrows():
+            cid = str(r.get('id_contrato') or '').strip()
+            if cid and cid != '0000-0000':
+                jur.add(cid)
+    return sorted(jur)
 
 
 def _cuentas_nuevas_desde_poliza(df_poliza, df_balanza, cuenta_padre, naturaleza='Acreedora', db_path=None):
@@ -650,7 +693,7 @@ def generar_reclasificacion_119(df_balanza, modo='cargo', prefijo_origen='400-01
 
 def generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza=None,
                                    incluir_413=True, incluir_420=True, incluir_400=True,
-                                   tolerancia=0.10):
+                                   tolerancia=0.10, excluir_contratos=None):
     """
     Genera la poliza de ajuste para diferencias en ingresos YTD
     (413-00 Intereses, 420-01 Comision de Apertura, 400-01-04 Valor Residual)
@@ -684,9 +727,10 @@ def generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza=None,
     filas, cuentas_destino = [], []
     resumen = {}
 
+    excl = set(excluir_contratos or [])
     for _, row in df_auditoria_nif.iterrows():
         cid = str(row.get('id_contrato', '') or '').strip()
-        if not cid:
+        if not cid or cid in excl:
             continue
         cli = str(row.get('cliente', '') or '').strip()
         nom_c = f"{cid} {cli}"[:50] if cli else f"CONTRATO {cid}"
@@ -748,7 +792,8 @@ def generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza=None,
 
 def generar_reclasificacion_cp_lp_activo(df_auditoria_nif, df_balanza=None,
                                          incluir_cartera=True, incluir_residual=True,
-                                         tolerancia_total=1.00, tolerancia_cplp=0.05):
+                                         tolerancia_total=1.00, tolerancia_cplp=0.05,
+                                         excluir_contratos=None):
     """
     Genera la poliza de reclasificacion entre Corto Plazo y Largo Plazo para
     contratos cuyo saldo total de activo coincide con el sistema pero tienen
@@ -782,9 +827,10 @@ def generar_reclasificacion_cp_lp_activo(df_auditoria_nif, df_balanza=None,
     filas, cuentas_destino = [], []
     resumen = {}
 
+    excl = set(excluir_contratos or [])
     for _, row in df_auditoria_nif.iterrows():
         cid = str(row.get('id_contrato', '') or '').strip()
-        if not cid:
+        if not cid or cid in excl:
             continue
         cli = str(row.get('cliente', '') or '').strip()
         nom_c = f"{cid} {cli}"[:50] if cli else f"CONTRATO {cid}"
@@ -850,6 +896,116 @@ def generar_reclasificacion_cp_lp_activo(df_auditoria_nif, df_balanza=None,
     return {'poliza': pd.DataFrame(filas, columns=COLS_RECLAS), 'resumen': resumen, 'cuentas_destino': cuentas_destino}
 
 
+def generar_traspaso_juridico_115_99(df_balanza, contratos_juridico,
+                                     rubros_incluir=('115-00', '125-00', '114-01', '126-00',
+                                                     '208-00', '228-00', '119-00', '119-02'),
+                                     prefijo_destino='115-99-01', db_path=None):
+    """
+    Deja en CERO las cuentas de cartera / residual / intereses por devengar / 119
+    de cada contrato en Juridico, mandando su saldo a la cuenta 115-99-01-MMMM-AAAA-00
+    correspondiente en una poliza de traspaso.
+
+    Regla contable (por cada cuenta origen del contrato con saldo distinto de cero):
+      - Si la cuenta origen tiene saldo DEUDOR (s_act_d > s_act_a, ej. 115-00, 125-00, 114-01, 126-00, 119-02):
+          CARGO a 115-99-01-MMMM-AAAA-00 (recibe saldo en Juridico)
+          ABONO a la cuenta origen (queda en $0.00)
+      - Si la cuenta origen tiene saldo ACREEDOR (s_act_a > s_act_d, ej. 208-00, 228-00, 119-00):
+          CARGO a la cuenta origen (queda en $0.00)
+          ABONO a 115-99-01-MMMM-AAAA-00 (netea el saldo en Juridico)
+
+    Retorna dict: poliza, resumen, cuentas_destino.
+    """
+    vacio = {'poliza': pd.DataFrame(columns=COLS_RECLAS), 'resumen': {}, 'cuentas_destino': []}
+    if df_balanza is None or df_balanza.empty or not contratos_juridico:
+        return vacio
+
+    jur_set = {str(c).strip() for c in contratos_juridico if c}
+    rub_set = set(rubros_incluir or [])
+    existentes = set(df_balanza['cuenta'].astype(str).str.strip())
+    mapa_db = obtener_mapa_contratos_db(db_path)
+
+    # Registrar siempre la cuenta 115-99-01 de cada contrato en juridico para alta en catalogo
+    cuentas_destino = []
+    for cid in sorted(jur_set):
+        cli = mapa_db.get(cid, {}).get('cliente', '')
+        nom_c = f"{cid} {cli}"[:50] if cli else f"CONTRATO {cid}"
+        cuentas_destino.append({
+            'CuentaDestino': f"{prefijo_destino}-{cid}-00",
+            'IDContrato': cid,
+            'NombreOrigen': nom_c,
+            'PrefSub': prefijo_destino,
+        })
+
+    df_sub = df_balanza[
+        df_balanza['id_contrato'].isin(jur_set) &
+        df_balanza['rubro'].isin(rub_set)
+    ].copy()
+
+    filas = []
+    resumen = {}
+
+    for _, row in df_sub.iterrows():
+        cta_origen = str(row['cuenta']).strip()
+        partes = cta_origen.split('-')
+        if len(partes) < 6 or partes[4] == '0000' or cta_origen.startswith('115-99'):
+            continue
+
+        saldo_deudor = round(float(row.get('s_act_d', 0) or 0) - float(row.get('s_act_a', 0) or 0), 2)
+        if abs(saldo_deudor) < 0.01:
+            continue
+
+        cid = str(row['id_contrato']).strip()
+        rubro = str(row['rubro']).strip()
+        nombre_orig = str(row.get('nombre', '') or '').strip()
+        cli = mapa_db.get(cid, {}).get('cliente', '')
+        nom_c = f"{cid} {cli}"[:50] if cli else (nombre_orig or f"CONTRATO {cid}")
+
+        cta_dest = f"{prefijo_destino}-{cid}-00"
+        val_dest = 'OK' if cta_dest in existentes else 'CREAR CUENTA'
+        monto = round(abs(saldo_deudor), 2)
+
+        base = {
+            'Concepto': f"Traspaso a Juridico 115-99-01 {cid}",
+            'CuentaOrigen': cta_origen,
+            'NombreOrigen': nom_c,
+            'Saldo': monto,
+            'CuentaMayorOrigen': rubro,
+            'CuentaDestino': cta_dest,
+            'IDContrato': cid,
+        }
+
+        if saldo_deudor > 0:
+            # Saldo deudor en origen -> CARGO 115-99-01, ABONO cuenta origen (queda en $0.00)
+            filas.append({**base, 'Cuenta': cta_dest.replace('-', ''), 'CuentaFmt': cta_dest,
+                          'Descripcion': f"JURÍDICO 115-99-01 {nom_c}",
+                          'Cargo': monto, 'Abono': 0.0, 'Tipo': 'Cargo',
+                          'Accion': f'CARGO a {prefijo_destino} Jurídico (recibe saldo de {rubro})',
+                          'Validacion': val_dest})
+            filas.append({**base, 'Cuenta': cta_origen.replace('-', ''), 'CuentaFmt': cta_origen,
+                          'Descripcion': f"{nombre_orig or rubro} {cid}",
+                          'Cargo': 0.0, 'Abono': monto, 'Tipo': 'Abono',
+                          'Accion': f'ABONO a {rubro} (deja cuenta en cero por jurídico)',
+                          'Validacion': 'OK'})
+        else:
+            # Saldo acreedor en origen (ej. 208-00 / 228-00) -> CARGO origen (queda en $0.00), ABONO 115-99-01
+            filas.append({**base, 'Cuenta': cta_origen.replace('-', ''), 'CuentaFmt': cta_origen,
+                          'Descripcion': f"{nombre_orig or rubro} {cid}",
+                          'Cargo': monto, 'Abono': 0.0, 'Tipo': 'Cargo',
+                          'Accion': f'CARGO a {rubro} (deja cuenta en cero por jurídico)',
+                          'Validacion': 'OK'})
+            filas.append({**base, 'Cuenta': cta_dest.replace('-', ''), 'CuentaFmt': cta_dest,
+                          'Descripcion': f"JURÍDICO 115-99-01 {nom_c}",
+                          'Cargo': 0.0, 'Abono': monto, 'Tipo': 'Abono',
+                          'Accion': f'ABONO a {prefijo_destino} Jurídico (netea saldo acreedor de {rubro})',
+                          'Validacion': val_dest})
+
+        r_info = resumen.setdefault(rubro, {'nombre': f"Traspaso {rubro} -> {prefijo_destino} Jurídico", 'total': 0.0, 'num_cuentas': 0})
+        r_info['total'] = round(r_info['total'] + monto, 2)
+        r_info['num_cuentas'] += 1
+
+    return {'poliza': pd.DataFrame(filas, columns=COLS_RECLAS), 'resumen': resumen, 'cuentas_destino': cuentas_destino}
+
+
 def generar_alta_cuentas_unificada(df_balanza, db_path=None, df_auditoria_nif=None):
     """
     Reune EN UNA SOLA TANDA todas las cuentas destino de las pestanas de
@@ -895,9 +1051,17 @@ def generar_alta_cuentas_unificada(df_balanza, db_path=None, df_auditoria_nif=No
             res_119['poliza'].iloc[::2][['CuentaDestino', 'IDContrato', 'NombreOrigen']].to_dict('records')
         ))
 
+    contratos_jur = obtener_contratos_juridico(df_balanza, db_path=db_path)
+    res_jur = generar_traspaso_juridico_115_99(df_balanza, contratos_jur, db_path=db_path)
+    if res_jur.get('cuentas_destino'):
+        fuentes.append((
+            '115-99-01 Jurídico (Tab 5)', '115-99-01', 'A', '105.01', 'Deudora', 'activo_cplp',
+            res_jur['cuentas_destino']
+        ))
+
     if df_auditoria_nif is not None and not df_auditoria_nif.empty:
-        res_ing = generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza)
-        res_cplp = generar_reclasificacion_cp_lp_activo(df_auditoria_nif, df_balanza)
+        res_ing = generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza, excluir_contratos=contratos_jur)
+        res_cplp = generar_reclasificacion_cp_lp_activo(df_auditoria_nif, df_balanza, excluir_contratos=contratos_jur)
 
         meta_pref = {
             '413-00':    ('413 (Tab 4)',       'H', '401.38', 'Acreedora', '413'),
@@ -2674,6 +2838,7 @@ def render_auditoria_balanza(db_path=None):
 
     n_420 = len(generar_reclasificacion_420(df_bal_inicial)['poliza']) // 2
     n_119 = len(generar_reclasificacion_119(df_bal_inicial)['poliza']) // 2
+    contratos_jur_detectados = obtener_contratos_juridico(df_bal_inicial, db_path=db_path)
     alta_unificada = generar_alta_cuentas_unificada(
         df_bal_inicial, db_path=db_path, df_auditoria_nif=tablas['df_auditoria_nif']
     )
@@ -2760,7 +2925,8 @@ def render_auditoria_balanza(db_path=None):
         )
         res_cplp = generar_reclasificacion_cp_lp_activo(
             tablas['df_auditoria_nif'], df_bal_inicial,
-            incluir_cartera=inc_cart_cplp, incluir_residual=inc_res_cplp
+            incluir_cartera=inc_cart_cplp, incluir_residual=inc_res_cplp,
+            excluir_contratos=contratos_jur_detectados
         )
         df_cplp = res_cplp['poliza']
         if df_cplp.empty:
@@ -2829,7 +2995,7 @@ def render_auditoria_balanza(db_path=None):
         res_ing_aj = generar_ajuste_ingresos_119_02(
             tablas['df_auditoria_nif'], df_bal_inicial,
             incluir_413=inc_413_aj, incluir_420=inc_420_aj, incluir_400=inc_400_aj,
-            tolerancia=float(tol_ing_aj)
+            tolerancia=float(tol_ing_aj), excluir_contratos=contratos_jur_detectados
         )
         df_ing_aj = res_ing_aj['poliza']
         if df_ing_aj.empty:
@@ -2862,6 +3028,78 @@ def render_auditoria_balanza(db_path=None):
             'saldo_115_99': '${:,.2f}'
         }
         st.dataframe(tablas['df_lenta_recuperacion'].style.format(fmt_lr), use_container_width=True, height=350)
+
+        # --- Póliza de Traspaso a Jurídico (dejar cuentas en cero -> 115-99-01) ---
+        st.markdown("---")
+        st.markdown("#### Póliza de Traspaso a Jurídico (`115-99-01`) — Dejar Cuentas en Cero")
+        st.caption(
+            "Deja en $0.00 las cuentas de cartera, residual, intereses por devengar y 119 de cada contrato en jurídico, "
+            "mandando el saldo a la subcuenta 115-99-01-MMMM-AAAA-00 del contrato. Estos contratos se excluyen automáticamente "
+            "de los ajustes normales de CP/LP e ingresos."
+        )
+        todos_cids_jur = sorted(set(contratos_jur_detectados) | set(
+            tablas['df_auditoria_nif']['id_contrato'].dropna().astype(str).tolist()
+            if not tablas['df_auditoria_nif'].empty else []
+        ))
+        cids_jur_sel = st.multiselect(
+            "Contratos en Jurídico a traspasar a 115-99-01 (detectados automáticamente desde BD y balanza):",
+            options=todos_cids_jur,
+            default=contratos_jur_detectados,
+            key="ms_contratos_juridico"
+        )
+        cj1, cj2, cj3, cj4 = st.columns(4)
+        with cj1:
+            jur_cart = st.checkbox("Cartera (115-00 y 125-00)", value=True, key="chk_jur_cart")
+        with cj2:
+            jur_res = st.checkbox("Residual (114-01 y 126-00)", value=True, key="chk_jur_res")
+        with cj3:
+            jur_int = st.checkbox("Int. por Devengar (208 y 228)", value=True, key="chk_jur_int")
+        with cj4:
+            jur_119 = st.checkbox("Anticipos / 119 (119-00 y 119-02)", value=True, key="chk_jur_119")
+
+        rubros_jur = []
+        if jur_cart:
+            rubros_jur += ['115-00', '125-00']
+        if jur_res:
+            rubros_jur += ['114-01', '126-00']
+        if jur_int:
+            rubros_jur += ['208-00', '228-00']
+        if jur_119:
+            rubros_jur += ['119-00', '119-02']
+
+        st.markdown(
+            "**Qué se carga y qué se abona:** "
+            "para cuentas con **saldo deudor** (`115-00`, `125-00`, `114-01`, `126-00`, `119-02`), se **CARGA** a `115-99-01` Jurídico y se **ABONA** a la cuenta origen (queda en `$0.00`); "
+            "para cuentas con **saldo acreedor** (`208-00`, `228-00`, `119-00`), se **CARGA** a la cuenta origen (queda en `$0.00`) y se **ABONA** a `115-99-01` Jurídico."
+        )
+        res_jur_ui = generar_traspaso_juridico_115_99(
+            df_bal_inicial, cids_jur_sel, rubros_incluir=tuple(rubros_jur), db_path=db_path
+        )
+        df_jur_ui = res_jur_ui['poliza']
+        if df_jur_ui.empty:
+            st.info(
+                "Los contratos en jurídico seleccionados ya tienen sus cuentas de cartera/residual/intereses en $0.00 "
+                "en la balanza cargada (o no tienen saldos pendientes por traspasar a 115-99-01)."
+            )
+        else:
+            tot_jur_mov = round(df_jur_ui['Cargo'].sum(), 2)
+            mj1, mj2, mj3 = st.columns(3)
+            mj1.metric("Cuentas dejadas en $0.00", f"{len(df_jur_ui) // 2}")
+            mj2.metric("Contratos en Jurídico", f"{df_jur_ui['IDContrato'].nunique()}")
+            mj3.metric("Total Movimientos (Cargo = Abono)", f"${tot_jur_mov:,.2f}")
+
+            _mostrar_movimientos_poliza(st, df_jur_ui, False)
+            st.markdown("---")
+            ley_jur = [
+                'Saldo deudor (115-00, 125-00, 114-01, 126-00, 119-02): CARGO a 115-99-01 Jurídico y ABONO a la cuenta origen (queda en $0.00).',
+                'Saldo acreedor (208-00, 228-00, 119-00): CARGO a la cuenta origen (queda en $0.00) y ABONO a 115-99-01 Jurídico.'
+            ]
+            _descargas_poliza(
+                st, df_jur_ui, res_jur_ui['resumen'], fecha_balanza, meta_inicial.get('empresa', ''),
+                fecha_corte_sis_str, "Poliza_Traspaso_Juridico_115_99",
+                "Póliza de Traspaso a Jurídico (115-99-01)", "TRASPASO A JURIDICO 115-99",
+                ley_jur, key="jur_115_99"
+            )
 
     with tab_liq:
         st.markdown("#### Auditoría de Contratos Concluidos y Liquidados al Corte")
