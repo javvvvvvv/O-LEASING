@@ -1213,7 +1213,7 @@ def generar_cierre_bajas_400_01_03(df_balanza, contratos_baja, excluir_contratos
     return {'poliza': pd.DataFrame(filas, columns=COLS_RECLAS), 'resumen': resumen, 'cuentas_destino': []}
 
 
-def generar_alta_cuentas_unificada(df_balanza, db_path=None, df_auditoria_nif=None):
+def generar_alta_cuentas_unificada(df_balanza, db_path=None, df_auditoria_nif=None, df_concil_ingresos=None):
     """
     Reune EN UNA SOLA TANDA todas las cuentas destino de las pestanas de
     reclasificacion y ajuste:
@@ -1275,9 +1275,10 @@ def generar_alta_cuentas_unificada(df_balanza, db_path=None, df_auditoria_nif=No
             res_sin['cuentas_destino']
         ))
 
-    if df_auditoria_nif is not None and not df_auditoria_nif.empty:
+    df_ing_src = df_concil_ingresos if (df_concil_ingresos is not None and not df_concil_ingresos.empty) else df_auditoria_nif
+    if (df_auditoria_nif is not None and not df_auditoria_nif.empty) or (df_ing_src is not None and not df_ing_src.empty):
         res_ing = generar_ajuste_ingresos_119_02(
-            df_auditoria_nif, df_balanza,
+            df_ing_src, df_balanza,
             contratos_juridico=contratos_jur, contratos_siniestro=contratos_sin
         )
         res_cplp = generar_reclasificacion_cp_lp_activo(df_auditoria_nif, df_balanza, excluir_contratos=excl_especiales)
@@ -1863,10 +1864,15 @@ def conciliar_balanza_vs_sistema(df_balanza, datos_sistema, fecha_corte_sistema,
     sub_115_99 = df_balanza[df_balanza['rubro'] == '115-99']
     bal_115_99_by_cid = sub_115_99.groupby('id_contrato')['s_act_d'].sum().to_dict()
 
-    # Cuentas de ingresos en balanza (acumuladas en el ejercicio)
-    bal_413_by_cid = df_balanza[df_balanza['rubro'] == '413-00'].groupby('id_contrato')['s_act_a'].sum().to_dict()
-    bal_400_04_by_cid = df_balanza[df_balanza['cuenta'].str.startswith('400-01-04') & df_balanza['id_contrato'].notna()].groupby('id_contrato')['s_act_a'].sum().to_dict()
-    bal_420_by_cid = df_balanza[df_balanza['rubro'] == '420-01'].groupby('id_contrato')['s_act_a'].sum().to_dict()
+    # Cuentas de ingresos en balanza (acumuladas en el ejercicio, solo subcuentas de detalle)
+    _bal_det = df_balanza[
+        df_balanza['id_contrato'].notna() &
+        (df_balanza['cuenta'].astype(str).str.split('-').str[4].fillna('') != '0000')
+    ].copy()
+    _bal_det['_neto_a'] = _bal_det['s_act_a'] - _bal_det['s_act_d']
+    bal_413_by_cid = _bal_det[_bal_det['rubro'] == '413-00'].groupby('id_contrato')['_neto_a'].sum().to_dict()
+    bal_400_04_by_cid = _bal_det[_bal_det['cuenta'].str.startswith('400-01-04')].groupby('id_contrato')['_neto_a'].sum().to_dict()
+    bal_420_by_cid = _bal_det[_bal_det['rubro'] == '420-01'].groupby('id_contrato')['_neto_a'].sum().to_dict()
 
     # -------------------------------------------------------------------------
     # 1. AUDITORÍA DE CARTERA ACTIVA E INGRESOS YTD (274 CONTRATOS)
@@ -2252,6 +2258,140 @@ def conciliar_balanza_vs_sistema(df_balanza, datos_sistema, fecha_corte_sistema,
         df_liq.sort_values(by=['residual', 'total_liq'], ascending=[False, False], inplace=True)
 
     # -------------------------------------------------------------------------
+    # 5B. CONCILIACIÓN COMPLETA DE INGRESOS YTD DEL EJERCICIO
+    # Incluye: (a) todos los contratos activos al corte,
+    #          (b) contratos que estuvieron activos desde el inicio del ejercicio
+    #              y causaron baja/vencimiento durante el año, y
+    #          (c) cualquier contrato liquidado o fuera de BD que tenga movimiento
+    #              indebido en 413-00, 400-01-04 o 420-01 en la balanza.
+    # -------------------------------------------------------------------------
+    ing_cols = [
+        'id_contrato', 'no_contrato', 'cliente', 'estatus', 'fecha_alta', 'fecha_vencimiento', 'plazo',
+        'int_ytd', 'b_int_413', 'dif_int_ytd',
+        'res_ytd', 'b_res_400', 'dif_res_ytd',
+        'com_ytd', 'b_com_420', 'dif_com_ytd',
+        'tot_ing_sist', 'tot_ing_bal', 'dif_tot_ing', 'diag_ing'
+    ]
+    rows_ing_extra = []
+    cids_ya_ing = set(df_auditoria_nif['id_contrato']) if not df_auditoria_nif.empty else set()
+
+    for _, con in df_liquidados.iterrows():
+        cid = str(con['ID_Contrato'] or '').strip()
+        if not cid or cid in cids_ya_ing:
+            continue
+        fa_str = str(con.get('Fecha_Alta') or '')[:10]
+        if not fa_str:
+            continue
+        try:
+            fa = datetime.datetime.strptime(fa_str, "%Y-%m-%d")
+        except Exception:
+            continue
+        fb = pd.to_datetime(con['Fecha_Baja']) if pd.notna(con.get('Fecha_Baja')) and str(con.get('Fecha_Baja')).strip() not in ('', 'None', 'NaT') else None
+        fv = pd.to_datetime(con['Fecha_Vencimiento']) if pd.notna(con.get('Fecha_Vencimiento')) else fa + datetime.timedelta(days=int(con.get('Plazo') or 1) * 30)
+        pl = int(con['Plazo']) if con.get('Plazo') else 1
+
+        int_ytd_l = 0.0
+        res_ytd_l = 0.0
+        com_ytd_l = 0.0
+        activo_en_ej = False
+
+        # Determinar si estuvo vigente en algún mes del ejercicio y_bal (enero..m_bal)
+        meses_activos_ej = []
+        for mes_i in range(1, m_bal + 1):
+            fp = pd.Timestamp(y_bal, mes_i, 1)
+            mc_i = (y_bal - fa.year) * 12 + (mes_i - fa.month) + 1
+            if 1 <= mc_i <= pl and (fb is None or fp <= fb):
+                meses_activos_ej.append(mc_i)
+
+        if meses_activos_ej:
+            activo_en_ej = True
+            inv = float(con['Valor_Sin_IVA'] or 0.0) - float(con['Anticipo_Monto'] or 0.0)
+            r = float(con['Mensualidad_Sin_IVA'] or 0.0)
+            res = float(con['Residual_Monto'] or 0.0)
+            t = float(con['Tasa_Calculada'] or 0.0)
+            com_tot = float(df_com_full.get(cid, 0.0) or 0.0)
+            com_mensual = com_tot / pl if pl > 0 else 0.0
+            dfa, _, _, _, _ = calc_amort(round(inv, 4), round(r, 4), round(res, 4), pl, round(t, 8))
+            vpr = vp_res(res, t, pl)
+            dfr = calc_res_amort(round(vpr, 4), round(t, 8), pl)
+            for mc_i in meses_activos_ej:
+                if mc_i <= len(dfa):
+                    int_ytd_l += float(dfa.iloc[mc_i - 1]['Interes'])
+                if mc_i <= len(dfr):
+                    res_ytd_l += float(dfr.iloc[mc_i - 1]['Interes'])
+                com_ytd_l += com_mensual
+
+        b_int_413 = round(float(bal_413_by_cid.get(cid, 0.0)), 2)
+        b_res_400 = round(float(bal_400_04_by_cid.get(cid, 0.0)), 2)
+        b_com_420 = round(float(bal_420_by_cid.get(cid, 0.0)), 2)
+        tiene_mov = (abs(b_int_413) > 0.01 or abs(b_res_400) > 0.01 or abs(b_com_420) > 0.01)
+
+        if not activo_en_ej and not tiene_mov:
+            continue
+
+        cids_ya_ing.add(cid)
+        int_ytd_l = round(int_ytd_l, 2)
+        res_ytd_l = round(res_ytd_l, 2)
+        com_ytd_l = round(com_ytd_l, 2)
+        dif_int = round(b_int_413 - int_ytd_l, 2)
+        dif_res = round(b_res_400 - res_ytd_l, 2)
+        dif_com = round(b_com_420 - com_ytd_l, 2)
+        tot_s = round(int_ytd_l + res_ytd_l + com_ytd_l, 2)
+        tot_b = round(b_int_413 + b_res_400 + b_com_420, 2)
+        dif_t = round(tot_b - tot_s, 2)
+
+        if not activo_en_ej and tiene_mov:
+            diag_i = "MOVIMIENTO INDEBIDO EN CONTRATO BAJA (PRE-EJERCICIO)"
+            est_lbl = f"BAJA (Pre-{y_bal})"
+        elif abs(dif_t) <= 0.10:
+            diag_i = "CONCILIADO AL CENTAVO (BAJA EN EJERCICIO)"
+            est_lbl = f"BAJA EN {y_bal}"
+        else:
+            diag_i = "VARIACIÓN EN INGRESOS (CONTRATO BAJA EN EJERCICIO)"
+            est_lbl = f"BAJA EN {y_bal}"
+
+        rows_ing_extra.append({
+            'id_contrato': cid, 'no_contrato': f"CONTRATO {cid}",
+            'cliente': con.get('Cliente', ''), 'estatus': est_lbl,
+            'fecha_alta': fa_str, 'fecha_vencimiento': fv.strftime('%Y-%m-%d'), 'plazo': pl,
+            'int_ytd': int_ytd_l, 'b_int_413': b_int_413, 'dif_int_ytd': dif_int,
+            'res_ytd': res_ytd_l, 'b_res_400': b_res_400, 'dif_res_ytd': dif_res,
+            'com_ytd': com_ytd_l, 'b_com_420': b_com_420, 'dif_com_ytd': dif_com,
+            'tot_ing_sist': tot_s, 'tot_ing_bal': tot_b, 'dif_tot_ing': dif_t,
+            'diag_ing': diag_i,
+        })
+
+    # Contratos con movimiento en 413/400-01-04/420-01 en balanza que no existen en BD
+    cids_bal_ing = (set(bal_413_by_cid.keys()) | set(bal_400_04_by_cid.keys()) | set(bal_420_by_cid.keys())) - cids_ya_ing
+    for cid in sorted(cids_bal_ing):
+        if not cid or cid == '0000-0000':
+            continue
+        b_int_413 = round(float(bal_413_by_cid.get(cid, 0.0)), 2)
+        b_res_400 = round(float(bal_400_04_by_cid.get(cid, 0.0)), 2)
+        b_com_420 = round(float(bal_420_by_cid.get(cid, 0.0)), 2)
+        if abs(b_int_413) <= 0.01 and abs(b_res_400) <= 0.01 and abs(b_com_420) <= 0.01:
+            continue
+        tot_b = round(b_int_413 + b_res_400 + b_com_420, 2)
+        rows_ing_extra.append({
+            'id_contrato': cid, 'no_contrato': f"CONTRATO {cid}",
+            'cliente': 'NO REGISTRADO EN BD', 'estatus': 'NO EN BD',
+            'fecha_alta': '', 'fecha_vencimiento': '', 'plazo': 0,
+            'int_ytd': 0.0, 'b_int_413': b_int_413, 'dif_int_ytd': b_int_413,
+            'res_ytd': 0.0, 'b_res_400': b_res_400, 'dif_res_ytd': b_res_400,
+            'com_ytd': 0.0, 'b_com_420': b_com_420, 'dif_com_ytd': b_com_420,
+            'tot_ing_sist': 0.0, 'tot_ing_bal': tot_b, 'dif_tot_ing': tot_b,
+            'diag_ing': 'MOVIMIENTO EN CONTRATO NO REGISTRADO EN BD',
+        })
+
+    df_ing_base = df_auditoria_nif[ing_cols].copy() if not df_auditoria_nif.empty else pd.DataFrame(columns=ing_cols)
+    if rows_ing_extra:
+        df_concil_ingresos = pd.concat([df_ing_base, pd.DataFrame(rows_ing_extra, columns=ing_cols)], ignore_index=True)
+    else:
+        df_concil_ingresos = df_ing_base
+    if not df_concil_ingresos.empty:
+        df_concil_ingresos = df_concil_ingresos.sort_values(by=['dif_tot_ing', 'id_contrato'], key=lambda s: s.abs() if s.name == 'dif_tot_ing' else s, ascending=[False, True]).reset_index(drop=True)
+
+    # -------------------------------------------------------------------------
     # 6. RESUMEN POR RUBRO CONTABLE NIF C-15 CON INGRESOS YTD
     # -------------------------------------------------------------------------
     tot_cart_cp_sis = df_auditoria_nif['cxc_cp_esperado'].sum()
@@ -2269,14 +2409,14 @@ def conciliar_balanza_vs_sistema(df_balanza, datos_sistema, fecha_corte_sistema,
     tot_int_lp_sis = df_auditoria_nif['int_lp_esperado'].sum()
     tot_int_lp_bal = df_auditoria_nif['balanza_int_lp'].sum()
 
-    tot_int_ytd_sis = df_auditoria_nif['int_ytd'].sum()
-    tot_int_ytd_bal = df_auditoria_nif['b_int_413'].sum()
+    tot_int_ytd_sis = df_concil_ingresos['int_ytd'].sum()
+    tot_int_ytd_bal = df_concil_ingresos['b_int_413'].sum()
 
-    tot_res_ytd_sis = df_auditoria_nif['res_ytd'].sum()
-    tot_res_ytd_bal = df_auditoria_nif['b_res_400'].sum()
+    tot_res_ytd_sis = df_concil_ingresos['res_ytd'].sum()
+    tot_res_ytd_bal = df_concil_ingresos['b_res_400'].sum()
 
-    tot_com_ytd_sis = df_auditoria_nif['com_ytd'].sum()
-    tot_com_ytd_bal = df_auditoria_nif['b_com_420'].sum()
+    tot_com_ytd_sis = df_concil_ingresos['com_ytd'].sum()
+    tot_com_ytd_bal = df_concil_ingresos['b_com_420'].sum()
 
     tot_115_99_bal = df_lr['saldo_115_99'].sum() if not df_lr.empty else 0.0
 
@@ -2288,9 +2428,9 @@ def conciliar_balanza_vs_sistema(df_balanza, datos_sistema, fecha_corte_sistema,
         {'rubro': 'Valor Residual Largo Plazo (126-00)', 'cuenta': cta_res_lp, 'sistema': tot_res_lp_sis, 'balanza': tot_res_lp_bal, 'diferencia': tot_res_lp_bal - tot_res_lp_sis, 'diagnostico': 'Residuales a largo plazo'},
         {'rubro': 'Intereses por Devengar Corto Plazo (208-00)', 'cuenta': cta_int_cp, 'sistema': tot_int_cp_sis, 'balanza': tot_int_cp_bal, 'diferencia': tot_int_cp_bal - tot_int_cp_sis, 'diagnostico': 'Pasivo diferido de intereses a devengar CP'},
         {'rubro': 'Intereses por Devengar Largo Plazo (228-00)', 'cuenta': cta_int_lp, 'sistema': tot_int_lp_sis, 'balanza': tot_int_lp_bal, 'diferencia': tot_int_lp_bal - tot_int_lp_sis, 'diagnostico': 'Pasivo diferido de intereses a devengar LP'},
-        {'rubro': 'Ingresos por Intereses del Ejercicio (413-00)', 'cuenta': cta_cap_amort, 'sistema': tot_int_ytd_sis, 'balanza': tot_int_ytd_bal, 'diferencia': tot_int_ytd_bal - tot_int_ytd_sis, 'diagnostico': 'Ingresos por intereses devengados del ejercicio (YTD)'},
-        {'rubro': 'Ingresos por Valor Residual (400-01-04)', 'cuenta': '400-01-04', 'sistema': tot_res_ytd_sis, 'balanza': tot_res_ytd_bal, 'diferencia': tot_res_ytd_bal - tot_res_ytd_sis, 'diagnostico': 'Intereses residuales devengados del ejercicio (YTD)'},
-        {'rubro': 'Ingresos por Comisión Apertura (420-01)', 'cuenta': '420-01-00', 'sistema': tot_com_ytd_sis, 'balanza': tot_com_ytd_bal, 'diferencia': tot_com_ytd_bal - tot_com_ytd_sis, 'diagnostico': 'Amortización de comisión por apertura del ejercicio (YTD)'},
+        {'rubro': 'Ingresos por Intereses del Ejercicio (413-00)', 'cuenta': cta_cap_amort, 'sistema': tot_int_ytd_sis, 'balanza': tot_int_ytd_bal, 'diferencia': tot_int_ytd_bal - tot_int_ytd_sis, 'diagnostico': 'Ingresos YTD de todos los contratos vigentes en el ejercicio + movimientos en bajas'},
+        {'rubro': 'Ingresos por Valor Residual (400-01-04)', 'cuenta': '400-01-04', 'sistema': tot_res_ytd_sis, 'balanza': tot_res_ytd_bal, 'diferencia': tot_res_ytd_bal - tot_res_ytd_sis, 'diagnostico': 'Intereses residuales YTD de contratos vigentes en el ejercicio + movimientos en bajas'},
+        {'rubro': 'Ingresos por Comisión Apertura (420-01)', 'cuenta': '420-01-00', 'sistema': tot_com_ytd_sis, 'balanza': tot_com_ytd_bal, 'diferencia': tot_com_ytd_bal - tot_com_ytd_sis, 'diagnostico': 'Amortización comisión apertura YTD de contratos vigentes en el ejercicio + bajas'},
     ]
 
     return {
@@ -2298,7 +2438,7 @@ def conciliar_balanza_vs_sistema(df_balanza, datos_sistema, fecha_corte_sistema,
         'df_conciliados_detalle': df_conciliados,
         'df_diferencias_causas': df_diferencias,
         'df_censo_conciliacion': df_censo,
-        'df_concil_ingresos': df_auditoria_nif,
+        'df_concil_ingresos': df_concil_ingresos,
         'df_lenta_recuperacion': df_lr,
         'df_concil_liquidados': df_liq,
         'resumen_rubros': pd.DataFrame(resumen_rubros),
@@ -2330,6 +2470,7 @@ def generar_excel_auditoria_balanza(excel_balanza_path, output_excel_path=None, 
     df_censo = tablas['df_censo_conciliacion']
     df_lr = tablas['df_lenta_recuperacion']
     df_liq = tablas['df_concil_liquidados']
+    df_ingresos = tablas.get('df_concil_ingresos', df_activos_all)
     cat = datos_sistema['catalogo_cuentas']
 
     cta_cxc_cp = cat.get('CXC_CP', {}).get('cuenta', '115-00-00')
@@ -2424,9 +2565,9 @@ def generar_excel_auditoria_balanza(excel_balanza_path, output_excel_path=None, 
         ("Valor Residual Largo Plazo (126-00)", cta_res_lp, df_activos_all['res_lp_esperado'].sum(), df_activos_all['balanza_res_lp'].sum(), "Residuales a largo plazo"),
         ("Intereses por Devengar Corto Plazo (208-00)", cta_int_cp, df_activos_all['int_cp_esperado'].sum(), df_activos_all['balanza_int_cp'].sum(), "Pasivo diferido de intereses a devengar CP"),
         ("Intereses por Devengar Largo Plazo (228-00)", cta_int_lp, df_activos_all['int_lp_esperado'].sum(), df_activos_all['balanza_int_lp'].sum(), "Pasivo diferido de intereses a devengar LP"),
-        ("Ingresos por Intereses del Ejercicio (413-00)", cta_cap_amort, df_activos_all['int_ytd'].sum(), df_activos_all['b_int_413'].sum(), "Ingresos por intereses devengados del ejercicio (YTD)"),
-        ("Ingresos por Valor Residual (400-01-04)", "400-01-04", df_activos_all['res_ytd'].sum(), df_activos_all['b_res_400'].sum(), "Intereses residuales devengados del ejercicio (YTD)"),
-        ("Ingresos por Comisión Apertura (420-01)", "420-01-00", df_activos_all['com_ytd'].sum(), df_activos_all['b_com_420'].sum(), "Amortización de comisión por apertura del ejercicio (YTD)"),
+        ("Ingresos por Intereses del Ejercicio (413-00)", cta_cap_amort, df_ingresos['int_ytd'].sum(), df_ingresos['b_int_413'].sum(), "Ingresos por intereses devengados del ejercicio (activos + bajas/movimientos en el ejercicio)"),
+        ("Ingresos por Valor Residual (400-01-04)", "400-01-04", df_ingresos['res_ytd'].sum(), df_ingresos['b_res_400'].sum(), "Intereses residuales devengados del ejercicio (activos + bajas/movimientos en el ejercicio)"),
+        ("Ingresos por Comisión Apertura (420-01)", "420-01-00", df_ingresos['com_ytd'].sum(), df_ingresos['b_com_420'].sum(), "Amortización de comisión por apertura del ejercicio (activos + bajas/movimientos en el ejercicio)"),
     ]
 
     r2_ini = r2
@@ -2637,7 +2778,7 @@ def generar_excel_auditoria_balanza(excel_balanza_path, output_excel_path=None, 
 
     r4 = 6
     r4_ini = r4
-    for _, irow in df_activos_all.iterrows():
+    for _, irow in tablas['df_concil_ingresos'].iterrows():
         ws4.cell(r4, 1, irow['id_contrato']).alignment = Alignment(horizontal="center")
         ws4.cell(r4, 2, irow['no_contrato']).alignment = Alignment(horizontal="center")
         ws4.cell(r4, 3, irow['cliente'])
@@ -3063,15 +3204,18 @@ def render_auditoria_balanza(db_path=None):
     contratos_sin_detectados = obtener_contratos_siniestro(df_bal_inicial, db_path=db_path)
     contratos_especiales_excl = sorted(set(contratos_jur_detectados) | set(contratos_sin_detectados))
     alta_unificada = generar_alta_cuentas_unificada(
-        df_bal_inicial, db_path=db_path, df_auditoria_nif=tablas['df_auditoria_nif']
+        df_bal_inicial, db_path=db_path,
+        df_auditoria_nif=tablas['df_auditoria_nif'],
+        df_concil_ingresos=tablas['df_concil_ingresos']
     )
     n_alta_total = alta_unificada['conteo']['total']
+    n_ing_ej = len(tablas['df_concil_ingresos'])
 
     tab_censo, tab_difs, tab_concil, tab_ingresos, tab_lr, tab_liq, tab_reclas, tab_420, tab_119, tab_alta = st.tabs([
         f"1. Censo y Resumen Ejecutivo [{n_activos}]",
         f"2. Análisis de Diferencias y Causas [{n_con_difs}]",
         f"3. Contratos Conciliados al 100% [{n_censo_conciliados}]",
-        f"4. Conciliación de Ingresos YTD [{n_activos}]",
+        f"4. Conciliación de Ingresos YTD [{n_ing_ej}]",
         f"5. Cartera en Lenta Recuperación (115-99) [{len(tablas['df_lenta_recuperacion'])}]",
         f"6. Contratos Liquidados [{len(tablas['df_concil_liquidados'])}]",
         f"7. Reclasificación 403/404/408 -> 413 [{n_reclas_413}]",
@@ -3175,8 +3319,11 @@ def render_auditoria_balanza(db_path=None):
             )
 
     with tab_ingresos:
-        st.markdown(f"#### Conciliación de Cuentas de Ingresos del Ejercicio YTD ({n_activos} Contratos)")
-        st.caption("Auditoría de ingresos por intereses (413-00), residuales (400-01-04) y comisión de apertura (420-01) devengados en el ejercicio.")
+        st.markdown(f"#### Conciliación de Cuentas de Ingresos del Ejercicio YTD ({n_ing_ej} Contratos)")
+        st.caption(
+            "Incluye TODOS los contratos vigentes desde el inicio del ejercicio (activos y bajas ocurridas durante el año), "
+            "más cualquier contrato liquidado previamente que presente movimientos indebidos en 413-00, 400-01-04 o 420-01."
+        )
         fmt_ing = {
             'int_ytd': '${:,.2f}',
             'b_int_413': '${:,.2f}',
@@ -3217,7 +3364,7 @@ def render_auditoria_balanza(db_path=None):
             "cuando **sobra ingreso en balanza** (`Balanza > Sistema`), se **CARGA** a la cuenta de ingreso y se **ABONA** a la contrapartida correspondiente (`119-02` / `115-99-01` / `115-99-02`)."
         )
         res_ing_aj = generar_ajuste_ingresos_119_02(
-            tablas['df_auditoria_nif'], df_bal_inicial,
+            tablas['df_concil_ingresos'], df_bal_inicial,
             incluir_413=inc_413_aj, incluir_420=inc_420_aj, incluir_400=inc_400_aj,
             tolerancia=float(tol_ing_aj),
             contratos_juridico=contratos_jur_detectados,
