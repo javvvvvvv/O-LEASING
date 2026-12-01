@@ -354,9 +354,14 @@ def obtener_mapa_contratos_db(db_path=None):
 
 
 def cuenta_padre_por_plazo(prefijo_sub, plazo):
-    """Para cuentas de ingresos (413-00 y 420-01), separa la cuenta padre por
-    plazo (12, 24, 36 o 48 meses) igual que el catalogo Contpaqi; otros plazos o
-    cuentas que no son de ingresos (p.ej. 119-00) usan la base -00."""
+    """Para cuentas de ingresos (413-00, 420-01 y 400-01-04), separa la cuenta
+    padre por plazo (12, 24, 36 o 48 meses) igual que el catalogo Contpaqi;
+    otros plazos o cuentas que no son de ingresos (p.ej. 119-00, 119-02,
+    115-00, 125-00, 114-01, 126-00) usan su cuenta base -00."""
+    if prefijo_sub == '400-01-04':
+        if plazo in _PLAZOS_INGRESO:
+            return f"400-01-{plazo:02d}-0000-0000-00"
+        return "400-01-04-0000-0000-00"
     if prefijo_sub in ('413-00', '420-01') and plazo in _PLAZOS_INGRESO:
         return f"{prefijo_sub}-{plazo:02d}-0000-0000-00"
     return f"{prefijo_sub}-00-0000-0000-00"
@@ -643,28 +648,226 @@ def generar_reclasificacion_119(df_balanza, modo='cargo', prefijo_origen='400-01
             'sin_contrato': pd.DataFrame(sin_contrato, columns=['Cuenta', 'Nombre', 'Saldo'])}
 
 
-def generar_alta_cuentas_unificada(df_balanza, db_path=None):
+def generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza=None,
+                                   incluir_413=True, incluir_420=True, incluir_400=True,
+                                   tolerancia=0.10):
     """
-    Reune EN UNA SOLA TANDA todas las cuentas destino de las 3 pestanas:
+    Genera la poliza de ajuste para diferencias en ingresos YTD
+    (413-00 Intereses, 420-01 Comision de Apertura, 400-01-04 Valor Residual)
+    mandando la diferencia contra la cuenta 119-02 de cada contrato.
+
+    Regla contable (dif = balanza - sistema):
+      - Si falta ingreso en balanza (dif < 0):
+          CARGO a 119-02-00-MMMM-AAAA-00 (reconoce devengo no facturado)
+          ABONO a 413 / 420-01 / 400-01-04 del contrato (completa el ingreso)
+      - Si sobra ingreso en balanza (dif > 0):
+          CARGO a 413 / 420-01 / 400-01-04 del contrato (disminuye excedente)
+          ABONO a 119-02-00-MMMM-AAAA-00 (contrapartida del ajuste)
+
+    Retorna dict: poliza, resumen, cuentas_destino.
+    """
+    vacio = {'poliza': pd.DataFrame(columns=COLS_RECLAS), 'resumen': {}, 'cuentas_destino': []}
+    if df_auditoria_nif is None or df_auditoria_nif.empty:
+        return vacio
+
+    existentes = (set(df_balanza['cuenta'].astype(str).str.strip())
+                  if df_balanza is not None and not df_balanza.empty else set())
+
+    conceptos = []
+    if incluir_413:
+        conceptos.append(('413-00', '413-00-00', 'Intereses (413-00)', 'dif_int_ytd'))
+    if incluir_420:
+        conceptos.append(('420-01', '420-01-00', 'Comisión Apertura (420-01)', 'dif_com_ytd'))
+    if incluir_400:
+        conceptos.append(('400-01-04', '400-01-04', 'Valor Residual (400-01-04)', 'dif_res_ytd'))
+
+    filas, cuentas_destino = [], []
+    resumen = {}
+
+    for _, row in df_auditoria_nif.iterrows():
+        cid = str(row.get('id_contrato', '') or '').strip()
+        if not cid:
+            continue
+        cli = str(row.get('cliente', '') or '').strip()
+        nom_c = f"{cid} {cli}"[:50] if cli else f"CONTRATO {cid}"
+        cta_119 = f"119-02-00-{cid}-00"
+
+        for clave, pref, nombre_lbl, col_dif in conceptos:
+            dif = round(float(row.get(col_dif, 0) or 0), 2)
+            if abs(dif) <= tolerancia:
+                continue
+            monto = round(abs(dif), 2)
+            cta_ing = f"{pref}-{cid}-00"
+            val_ing = 'OK' if (not existentes or cta_ing in existentes) else 'CREAR CUENTA'
+            val_119 = 'OK' if (not existentes or cta_119 in existentes) else 'CREAR CUENTA'
+
+            base = {
+                'Concepto': f"Ajuste {clave} vs 119-02 {cid}",
+                'CuentaOrigen': cta_ing,
+                'NombreOrigen': nom_c,
+                'Saldo': monto,
+                'CuentaMayorOrigen': clave,
+                'CuentaDestino': cta_119,
+                'IDContrato': cid,
+            }
+
+            if dif < 0:
+                # Falta ingreso en balanza -> CARGO 119-02, ABONO ingreso
+                filas.append({**base, 'Cuenta': cta_119.replace('-', ''), 'CuentaFmt': cta_119,
+                              'Descripcion': f"DEVENGADO NO FACTURADO {nom_c}",
+                              'Cargo': monto, 'Abono': 0.0, 'Tipo': 'Cargo',
+                              'Accion': 'CARGO a 119-02 (reconoce devengo faltante)',
+                              'Validacion': val_119})
+                filas.append({**base, 'Cuenta': cta_ing.replace('-', ''), 'CuentaFmt': cta_ing,
+                              'Descripcion': f"{nombre_lbl.upper()} {nom_c}",
+                              'Cargo': 0.0, 'Abono': monto, 'Tipo': 'Abono',
+                              'Accion': f'ABONO a {clave} (completa ingreso devengado)',
+                              'Validacion': val_ing})
+            else:
+                # Sobra ingreso en balanza -> CARGO ingreso, ABONO 119-02
+                filas.append({**base, 'Cuenta': cta_ing.replace('-', ''), 'CuentaFmt': cta_ing,
+                              'Descripcion': f"{nombre_lbl.upper()} {nom_c}",
+                              'Cargo': monto, 'Abono': 0.0, 'Tipo': 'Cargo',
+                              'Accion': f'CARGO a {clave} (disminuye ingreso excedente)',
+                              'Validacion': val_ing})
+                filas.append({**base, 'Cuenta': cta_119.replace('-', ''), 'CuentaFmt': cta_119,
+                              'Descripcion': f"DEVENGADO NO FACTURADO {nom_c}",
+                              'Cargo': 0.0, 'Abono': monto, 'Tipo': 'Abono',
+                              'Accion': 'ABONO a 119-02 (contrapartida ajuste ingreso)',
+                              'Validacion': val_119})
+
+            cuentas_destino.append({'CuentaDestino': cta_ing, 'IDContrato': cid, 'NombreOrigen': nom_c, 'PrefSub': clave})
+            cuentas_destino.append({'CuentaDestino': cta_119, 'IDContrato': cid, 'NombreOrigen': nom_c, 'PrefSub': '119-02'})
+
+            r_info = resumen.setdefault(clave, {'nombre': f"{nombre_lbl} vs 119-02", 'total': 0.0, 'num_cuentas': 0})
+            r_info['total'] = round(r_info['total'] + monto, 2)
+            r_info['num_cuentas'] += 1
+
+    return {'poliza': pd.DataFrame(filas, columns=COLS_RECLAS), 'resumen': resumen, 'cuentas_destino': cuentas_destino}
+
+
+def generar_reclasificacion_cp_lp_activo(df_auditoria_nif, df_balanza=None,
+                                         incluir_cartera=True, incluir_residual=True,
+                                         tolerancia_total=1.00, tolerancia_cplp=0.05):
+    """
+    Genera la poliza de reclasificacion entre Corto Plazo y Largo Plazo para
+    contratos cuyo saldo total de activo coincide con el sistema pero tienen
+    desfasado el corte entre CP y LP:
+      - Cartera CxC Rentas: 115-00 (CP) <-> 125-00 (LP)
+      - CxC Valor Residual: 114-01 (CP) <-> 126-00 (LP)
+
+    Regla contable (Cuentas de Activo, naturaleza deudora; dif_cp = balanza_cp - esperado_cp):
+      - Si dif_cp > 0 (sobra en CP, falta en LP -> pasar de CP a LP):
+          CARGO a LP (125-00 o 126-00) -> aumenta largo plazo
+          ABONO a CP (115-00 o 114-01) -> disminuye corto plazo
+      - Si dif_cp < 0 (falta en CP, sobra en LP -> pasar de LP a CP):
+          CARGO a CP (115-00 o 114-01) -> aumenta corto plazo
+          ABONO a LP (125-00 o 126-00) -> disminuye largo plazo
+
+    Retorna dict: poliza, resumen, cuentas_destino.
+    """
+    vacio = {'poliza': pd.DataFrame(columns=COLS_RECLAS), 'resumen': {}, 'cuentas_destino': []}
+    if df_auditoria_nif is None or df_auditoria_nif.empty:
+        return vacio
+
+    existentes = (set(df_balanza['cuenta'].astype(str).str.strip())
+                  if df_balanza is not None and not df_balanza.empty else set())
+
+    pares = []
+    if incluir_cartera:
+        pares.append(('Cartera CP/LP', '115-00', '125-00', 'tot_cart_bal', 'tot_cart_esp', 'dif_cxc_cp', 'dif_cxc_lp'))
+    if incluir_residual:
+        pares.append(('Residual CP/LP', '114-01', '126-00', 'tot_res_bal', 'tot_res_esp', 'dif_res_cp', 'dif_res_lp'))
+
+    filas, cuentas_destino = [], []
+    resumen = {}
+
+    for _, row in df_auditoria_nif.iterrows():
+        cid = str(row.get('id_contrato', '') or '').strip()
+        if not cid:
+            continue
+        cli = str(row.get('cliente', '') or '').strip()
+        nom_c = f"{cid} {cli}"[:50] if cli else f"CONTRATO {cid}"
+
+        for clave, pref_cp, pref_lp, col_tbal, col_tesp, col_dcp, col_dlp in pares:
+            t_bal = float(row.get(col_tbal, 0) or 0)
+            t_esp = float(row.get(col_tesp, 0) or 0)
+            if t_bal <= 0.01 or abs(t_bal - t_esp) > tolerancia_total:
+                continue
+            dif_cp = round(float(row.get(col_dcp, 0) or 0), 2)
+            dif_lp = round(float(row.get(col_dlp, 0) or 0), 2)
+            if abs(dif_cp) <= tolerancia_cplp or abs(dif_lp) <= tolerancia_cplp:
+                continue
+
+            monto = round(abs(dif_cp), 2)
+            cta_cp = f"{pref_cp}-00-{cid}-00"
+            cta_lp = f"{pref_lp}-00-{cid}-00"
+            val_cp = 'OK' if (not existentes or cta_cp in existentes) else 'CREAR CUENTA'
+            val_lp = 'OK' if (not existentes or cta_lp in existentes) else 'CREAR CUENTA'
+
+            base = {
+                'Concepto': f"Reclasif {clave} {cid}",
+                'CuentaOrigen': cta_cp if dif_cp > 0 else cta_lp,
+                'NombreOrigen': nom_c,
+                'Saldo': monto,
+                'CuentaMayorOrigen': clave,
+                'CuentaDestino': cta_lp if dif_cp > 0 else cta_cp,
+                'IDContrato': cid,
+            }
+
+            if dif_cp > 0:
+                # Sobra CP, falta LP -> CARGO LP, ABONO CP
+                filas.append({**base, 'Cuenta': cta_lp.replace('-', ''), 'CuentaFmt': cta_lp,
+                              'Descripcion': f"{clave.upper()} LP {nom_c}",
+                              'Cargo': monto, 'Abono': 0.0, 'Tipo': 'Cargo',
+                              'Accion': f'CARGO a {pref_lp} LP (aumenta largo plazo)',
+                              'Validacion': val_lp})
+                filas.append({**base, 'Cuenta': cta_cp.replace('-', ''), 'CuentaFmt': cta_cp,
+                              'Descripcion': f"{clave.upper()} CP {nom_c}",
+                              'Cargo': 0.0, 'Abono': monto, 'Tipo': 'Abono',
+                              'Accion': f'ABONO a {pref_cp} CP (disminuye corto plazo)',
+                              'Validacion': val_cp})
+            else:
+                # Falta CP, sobra LP -> CARGO CP, ABONO LP
+                filas.append({**base, 'Cuenta': cta_cp.replace('-', ''), 'CuentaFmt': cta_cp,
+                              'Descripcion': f"{clave.upper()} CP {nom_c}",
+                              'Cargo': monto, 'Abono': 0.0, 'Tipo': 'Cargo',
+                              'Accion': f'CARGO a {pref_cp} CP (aumenta corto plazo)',
+                              'Validacion': val_cp})
+                filas.append({**base, 'Cuenta': cta_lp.replace('-', ''), 'CuentaFmt': cta_lp,
+                              'Descripcion': f"{clave.upper()} LP {nom_c}",
+                              'Cargo': 0.0, 'Abono': monto, 'Tipo': 'Abono',
+                              'Accion': f'ABONO a {pref_lp} LP (disminuye largo plazo)',
+                              'Validacion': val_lp})
+
+            cuentas_destino.append({'CuentaDestino': cta_cp, 'IDContrato': cid, 'NombreOrigen': nom_c, 'PrefSub': pref_cp})
+            cuentas_destino.append({'CuentaDestino': cta_lp, 'IDContrato': cid, 'NombreOrigen': nom_c, 'PrefSub': pref_lp})
+
+            r_info = resumen.setdefault(clave, {'nombre': f"Reclasificación {clave} ({pref_cp} <-> {pref_lp})", 'total': 0.0, 'num_cuentas': 0})
+            r_info['total'] = round(r_info['total'] + monto, 2)
+            r_info['num_cuentas'] += 1
+
+    return {'poliza': pd.DataFrame(filas, columns=COLS_RECLAS), 'resumen': resumen, 'cuentas_destino': cuentas_destino}
+
+
+def generar_alta_cuentas_unificada(df_balanza, db_path=None, df_auditoria_nif=None):
+    """
+    Reune EN UNA SOLA TANDA todas las cuentas destino de las pestanas de
+    reclasificacion y ajuste:
       - Pestana 7: 413-00-00-MMMM-AAAA-00 (ingresos, padre separado por plazo)
       - Pestana 8: 420-01-00-MMMM-AAAA-00 (ingresos, padre separado por plazo)
       - Pestana 9: 119-00-00-MMMM-AAAA-00 (anticipos, padre unico 119-00-00)
+      - Pestana 4 (opcional si df_auditoria_nif): 119-02, 413-00, 420-01, 400-01-04
+      - Pestana 3 (opcional si df_auditoria_nif): 115-00, 125-00, 114-01, 126-00
 
     Incluye TODAS las cuentas destino aunque ya aparezcan en la balanza o en
     Contpaqi, para evitar errores o faltantes al importar en una sola carga.
-
-    Para ingresos (413 y 420-01), consulta `leasing.db` y asigna la cuenta padre
-    del plazo contractual (12, 24, 36 o 48 meses; otros plazos o sin contrato en
-    BD usan la cuenta base -00). Para 119-00 usa siempre 119-00-00-0000-0000-00.
-
-    Retorna dict: cuentas (DataFrame COLS_ALTA_UNIFICADA), padres (DataFrame),
-                  conteo ({'413': n, '420': n, '119': n, 'total': n}).
     """
     if df_balanza is None or df_balanza.empty:
         return {
             'cuentas': pd.DataFrame(columns=COLS_ALTA_UNIFICADA),
             'padres': pd.DataFrame(columns=COLS_ALTA_UNIFICADA),
-            'conteo': {'413': 0, '420': 0, '119': 0, 'total': 0},
+            'conteo': {'413': 0, '420': 0, '119': 0, '119_02': 0, '400_04': 0, 'activo_cplp': 0, 'total': 0},
         }
 
     existentes = set(df_balanza['cuenta'].astype(str).str.strip())
@@ -674,29 +877,51 @@ def generar_alta_cuentas_unificada(df_balanza, db_path=None):
     res_420 = generar_reclasificacion_420(df_balanza)
     res_119 = generar_reclasificacion_119(df_balanza)
 
-    # Extraer tuplas (origen_label, pref_sub, tipo_txt, agrup_sat, naturaleza, registros)
+    # Extraer tuplas (origen_label, pref_sub, tipo_txt, agrup_sat, naturaleza, key_conteo, registros)
     fuentes = []
     if not df_413.empty:
         fuentes.append((
-            '413 (Tab 7)', '413-00', 'H', '401.38', 'Acreedora',
+            '413 (Tab 7)', '413-00', 'H', '401.38', 'Acreedora', '413',
             df_413.iloc[::2][['CuentaDestino', 'IDContrato', 'NombreOrigen']].to_dict('records')
         ))
     if res_420.get('todas_destino'):
         fuentes.append((
-            '420-01 (Tab 8)', '420-01', 'H', '401.38', 'Acreedora',
+            '420-01 (Tab 8)', '420-01', 'H', '401.38', 'Acreedora', '420',
             res_420['todas_destino']
         ))
     if not res_119['poliza'].empty:
         fuentes.append((
-            '119-00 (Tab 9)', '119-00', 'A', '121.01', 'Acreedora',
+            '119-00 (Tab 9)', '119-00', 'A', '121.01', 'Acreedora', '119',
             res_119['poliza'].iloc[::2][['CuentaDestino', 'IDContrato', 'NombreOrigen']].to_dict('records')
         ))
 
-    cuentas_map = {}
-    conteo = {'413': 0, '420': 0, '119': 0}
+    if df_auditoria_nif is not None and not df_auditoria_nif.empty:
+        res_ing = generar_ajuste_ingresos_119_02(df_auditoria_nif, df_balanza)
+        res_cplp = generar_reclasificacion_cp_lp_activo(df_auditoria_nif, df_balanza)
 
-    for origen_lbl, pref_sub, tipo_txt, agrup_sat, naturaleza, recs in fuentes:
-        key_c = '413' if pref_sub == '413-00' else ('420' if pref_sub == '420-01' else '119')
+        meta_pref = {
+            '413-00':    ('413 (Tab 4)',       'H', '401.38', 'Acreedora', '413'),
+            '420-01':    ('420-01 (Tab 4)',    'H', '401.38', 'Acreedora', '420'),
+            '400-01-04': ('400-01-04 (Tab 4)', 'H', '401.38', 'Acreedora', '400_04'),
+            '119-02':    ('119-02 (Tab 4)',    'A', '121.01', 'Deudora',   '119_02'),
+            '115-00':    ('115-00 CP (Tab 3)', 'A', '105.01', 'Deudora',   'activo_cplp'),
+            '125-00':    ('125-00 LP (Tab 3)', 'A', '105.01', 'Deudora',   'activo_cplp'),
+            '114-01':    ('114-01 CP (Tab 3)', 'A', '105.01', 'Deudora',   'activo_cplp'),
+            '126-00':    ('126-00 LP (Tab 3)', 'A', '105.01', 'Deudora',   'activo_cplp'),
+        }
+        por_pref = {}
+        for rec in res_ing.get('cuentas_destino', []) + res_cplp.get('cuentas_destino', []):
+            por_pref.setdefault(rec['PrefSub'], []).append(rec)
+        for psub, recs in por_pref.items():
+            if psub in meta_pref:
+                olbl, ttxt, asat, nat, kc = meta_pref[psub]
+                fuentes.append((olbl, psub, ttxt, asat, nat, kc, recs))
+
+    cuentas_map = {}
+    conteo = {'413': 0, '420': 0, '119': 0, '119_02': 0, '400_04': 0, 'activo_cplp': 0}
+
+    for origen_lbl, pref_sub, tipo_txt, agrup_sat, naturaleza, key_c, recs in fuentes:
+        es_ingreso_plazo = pref_sub in ('413-00', '420-01', '400-01-04')
         for r in recs:
             cta = str(r.get('CuentaDestino', '')).strip()
             if not cta or cta.endswith('-0000-0000-00') or cta in cuentas_map:
@@ -709,7 +934,7 @@ def generar_alta_cuentas_unificada(df_balanza, db_path=None):
                    (str(r.get('NombreOrigen', '') or '').strip() or f"CONTRATO N.{cid}"))
             padre = cuenta_padre_por_plazo(pref_sub, plz)
             plazo_lbl = (f"{plz} meses" if plz in _PLAZOS_INGRESO
-                         else (f"{plz} m (Base)" if plz else "Base / Sin BD")) if pref_sub in ('413-00', '420-01') else "No aplica"
+                         else (f"{plz} m (Base)" if plz else "Base / Sin BD")) if es_ingreso_plazo else "No aplica"
 
             cuentas_map[cta] = {
                 'Origen': origen_lbl,
@@ -736,12 +961,17 @@ def generar_alta_cuentas_unificada(df_balanza, db_path=None):
     padres_rows = []
     if not df_cuentas.empty:
         usados = set(df_cuentas['CuentaPadre'])
-        for pref_sub, padre_raiz in [('413-00', '413-00-00-0000-0000-00'), ('420-01', '420-01-00-0000-0000-00')]:
+        specs_padres = [
+            ('413-00', '413-00-00-0000-0000-00', '413-00'),
+            ('420-01', '420-01-00-0000-0000-00', '420-01'),
+            ('400-01', '400-01-04-0000-0000-00', '400-01-04'),
+        ]
+        for pref_p, padre_raiz, lbl_p in specs_padres:
             for plz in _PLAZOS_INGRESO:
-                cp = f"{pref_sub}-{plz:02d}-0000-0000-00"
+                cp = f"{pref_p}-{plz:02d}-0000-0000-00"
                 if cp in usados:
                     padres_rows.append({
-                        'Origen': f"Acumuladora {pref_sub}",
+                        'Origen': f"Acumuladora {lbl_p}",
                         'Codigo': cp,
                         'CodigoSinGuiones': cp.replace('-', ''),
                         'Nombre': f"Contratos a {plz} meses",
@@ -2444,7 +2674,9 @@ def render_auditoria_balanza(db_path=None):
 
     n_420 = len(generar_reclasificacion_420(df_bal_inicial)['poliza']) // 2
     n_119 = len(generar_reclasificacion_119(df_bal_inicial)['poliza']) // 2
-    alta_unificada = generar_alta_cuentas_unificada(df_bal_inicial, db_path=db_path)
+    alta_unificada = generar_alta_cuentas_unificada(
+        df_bal_inicial, db_path=db_path, df_auditoria_nif=tablas['df_auditoria_nif']
+    )
     n_alta_total = alta_unificada['conteo']['total']
 
     tab_censo, tab_difs, tab_concil, tab_ingresos, tab_lr, tab_liq, tab_reclas, tab_420, tab_119, tab_alta = st.tabs([
@@ -2508,6 +2740,51 @@ def render_auditoria_balanza(db_path=None):
         }
         st.dataframe(tablas['df_conciliados_detalle'].style.format(fmt_concil), use_container_width=True, height=480)
 
+        # --- Póliza de Reclasificación Corto vs Largo Plazo en Activos ---
+        st.markdown("---")
+        st.markdown("#### Póliza de Reclasificación Corto vs Largo Plazo (Cuentas de Activo)")
+        st.caption(
+            "Ajusta automáticamente uno contra otro los contratos cuyo saldo total de activo está conciliado "
+            "contra el sistema, pero presentan diferencia entre Corto Plazo y Largo Plazo."
+        )
+        cp_c1, cp_c2, _cp_c3 = st.columns([1, 1, 2])
+        with cp_c1:
+            inc_cart_cplp = st.checkbox("Cartera CxC (115-00 CP ↔ 125-00 LP)", value=True, key="chk_cplp_cart")
+        with cp_c2:
+            inc_res_cplp = st.checkbox("Valor Residual (114-01 CP ↔ 126-00 LP)", value=True, key="chk_cplp_res")
+
+        st.markdown(
+            "**Qué se carga y qué se abona (Cuentas de Activo):** "
+            "si **sobra en Corto Plazo y falta en Largo Plazo**, se **CARGA** a Largo Plazo (`125-00` / `126-00`) y se **ABONA** a Corto Plazo (`115-00` / `114-01`); "
+            "si **falta en Corto Plazo y sobra en Largo Plazo**, se **CARGA** a Corto Plazo (`115-00` / `114-01`) y se **ABONA** a Largo Plazo (`125-00` / `126-00`)."
+        )
+        res_cplp = generar_reclasificacion_cp_lp_activo(
+            tablas['df_auditoria_nif'], df_bal_inicial,
+            incluir_cartera=inc_cart_cplp, incluir_residual=inc_res_cplp
+        )
+        df_cplp = res_cplp['poliza']
+        if df_cplp.empty:
+            st.info("No hay contratos con saldo total conciliado que requieran reclasificación entre Corto y Largo Plazo.")
+        else:
+            tot_cplp = round(df_cplp['Cargo'].sum(), 2)
+            m_cp1, m_cp2, m_cp3 = st.columns(3)
+            m_cp1.metric("Reclasificaciones CP ↔ LP", f"{len(df_cplp) // 2}")
+            m_cp2.metric("Contratos Afectados", f"{df_cplp['IDContrato'].nunique()}")
+            m_cp3.metric("Importe Reclasificado", f"${tot_cplp:,.2f}")
+
+            _mostrar_movimientos_poliza(st, df_cplp, False)
+            st.markdown("---")
+            ley_cplp = [
+                'Sobra en CP / falta en LP: CARGO a Largo Plazo (125-00 / 126-00) y ABONO a Corto Plazo (115-00 / 114-01).',
+                'Falta en CP / sobra en LP: CARGO a Corto Plazo (115-00 / 114-01) y ABONO a Largo Plazo (125-00 / 126-00).'
+            ]
+            _descargas_poliza(
+                st, df_cplp, res_cplp['resumen'], fecha_balanza, meta_inicial.get('empresa', ''),
+                fecha_corte_sis_str, "Poliza_Reclasificacion_CP_LP_Activos",
+                "Póliza de Reclasificación CP / LP en Cuentas de Activo", "RECLASIFICACION CP LP ACTIVOS",
+                ley_cplp, key="cplp"
+            )
+
     with tab_ingresos:
         st.markdown(f"#### Conciliación de Cuentas de Ingresos del Ejercicio YTD ({n_activos} Contratos)")
         st.caption("Auditoría de ingresos por intereses (413-00), residuales (400-01-04) y comisión de apertura (420-01) devengados en el ejercicio.")
@@ -2526,6 +2803,56 @@ def render_auditoria_balanza(db_path=None):
             'dif_tot_ing': '${:,.2f}',
         }
         st.dataframe(tablas['df_concil_ingresos'].style.format(fmt_ing), use_container_width=True, height=480)
+
+        # --- Póliza de Ajuste de Ingresos (413, 420-01, 400-01-04) contra 119-02 ---
+        st.markdown("---")
+        st.markdown("#### Póliza de Ajuste de Diferencias en Ingresos contra 119-02")
+        st.caption(
+            "Envía la diferencia YTD de cada contrato en 413-00 (Intereses), 420-01 (Comisión de Apertura) y "
+            "400-01-04 (Valor Residual) contra la cuenta 119-02-00-MMMM-AAAA-00 del mismo contrato."
+        )
+        ci_1, ci_2, ci_3, ci_4 = st.columns([1, 1, 1, 1])
+        with ci_1:
+            inc_413_aj = st.checkbox("413-00 Intereses", value=True, key="chk_aj_413")
+        with ci_2:
+            inc_420_aj = st.checkbox("420-01 Comisión Apertura", value=True, key="chk_aj_420")
+        with ci_3:
+            inc_400_aj = st.checkbox("400-01-04 Valor Residual", value=True, key="chk_aj_400")
+        with ci_4:
+            tol_ing_aj = st.number_input("Tolerancia ($):", min_value=0.01, value=0.10, step=0.05, key="num_tol_ing_aj")
+
+        st.markdown(
+            "**Qué se carga y qué se abona:** "
+            "cuando **falta ingreso en balanza** (`Balanza < Sistema`), se **CARGA** a `119-02` del contrato y se **ABONA** a la cuenta de ingreso (`413-00`, `420-01` o `400-01-04`); "
+            "cuando **sobra ingreso en balanza** (`Balanza > Sistema`), se **CARGA** a la cuenta de ingreso y se **ABONA** a `119-02` del contrato."
+        )
+        res_ing_aj = generar_ajuste_ingresos_119_02(
+            tablas['df_auditoria_nif'], df_bal_inicial,
+            incluir_413=inc_413_aj, incluir_420=inc_420_aj, incluir_400=inc_400_aj,
+            tolerancia=float(tol_ing_aj)
+        )
+        df_ing_aj = res_ing_aj['poliza']
+        if df_ing_aj.empty:
+            st.success("Todos los ingresos seleccionados están conciliados dentro de la tolerancia; no hay ajustes contra 119-02.")
+        else:
+            tot_ing_aj = round(df_ing_aj['Cargo'].sum(), 2)
+            mi_1, mi_2, mi_3 = st.columns(3)
+            mi_1.metric("Ajustes de Ingreso vs 119-02", f"{len(df_ing_aj) // 2}")
+            mi_2.metric("Contratos Afectados", f"{df_ing_aj['IDContrato'].nunique()}")
+            mi_3.metric("Total Movimientos (Cargo = Abono)", f"${tot_ing_aj:,.2f}")
+
+            _mostrar_movimientos_poliza(st, df_ing_aj, False)
+            st.markdown("---")
+            ley_ing = [
+                'Falta ingreso en balanza (Balanza < Sistema): CARGO a 119-02-00 del contrato y ABONO a 413-00 / 420-01 / 400-01-04.',
+                'Sobra ingreso en balanza (Balanza > Sistema): CARGO a 413-00 / 420-01 / 400-01-04 y ABONO a 119-02-00 del contrato.'
+            ]
+            _descargas_poliza(
+                st, df_ing_aj, res_ing_aj['resumen'], fecha_balanza, meta_inicial.get('empresa', ''),
+                fecha_corte_sis_str, "Poliza_Ajuste_Ingresos_vs_119_02",
+                "Póliza de Ajuste de Ingresos (413, 420-01, 400-01-04) vs 119-02", "AJUSTE INGRESOS VS 119-02",
+                ley_ing, key="ing_119_02"
+            )
 
     with tab_lr:
         st.markdown("#### Cartera en Lenta Recuperación / Jurídico y Seguros (Cuenta 115-99)")
@@ -2827,11 +3154,11 @@ def render_auditoria_balanza(db_path=None):
     # TAB 10 — ALTA MASIVA EN CONTPAQI (LAS 3 PESTAÑAS EN UNA SOLA TANDA)
     # =========================================================================
     with tab_alta:
-        st.markdown("#### Alta de Cuentas en Contpaqi (3 pestañas en una sola tanda)")
+        st.markdown("#### Alta de Cuentas en Contpaqi (Todas las pólizas en una sola tanda)")
         st.caption(
-            "Reúne en un solo TXT de Contpaqi (misma estructura fija de 'cuentas octubre nif.txt') todas las cuentas "
-            "destino de las pestañas 7 (413-00), 8 (420-01) y 9 (119-00), incluyendo las que ya estén creadas para evitar "
-            "errores o faltantes. En ingresos (413 y 420-01) la cuenta padre va separada por plazo (12, 24, 36 o 48 meses)."
+            "Reúne en un solo TXT de Contpaqi (estructura fija de 228 caracteres idéntica a 'cuentas octubre nif.txt') "
+            "todas las cuentas destino de las pestañas 3 (CP/LP Activos), 4 (Ingresos vs 119-02), 7 (413-00), 8 (420-01) "
+            "y 9 (119-00), incluyendo las que ya existan. En ingresos (413, 420-01 y 400-01-04) la cuenta padre va separada por plazo."
         )
 
         df_alta = alta_unificada['cuentas']
@@ -2839,13 +3166,15 @@ def render_auditoria_balanza(db_path=None):
         cnt_alta = alta_unificada['conteo']
 
         if df_alta.empty:
-            st.info("No hay cuentas destino en las pestañas 7, 8 o 9 para exportar.")
+            st.info("No hay cuentas destino para exportar.")
         else:
-            ka1, ka2, ka3, ka4 = st.columns(4)
-            ka1.metric("Total cuentas (3 pestañas)", f"{cnt_alta['total']}")
-            ka2.metric("413-00 (Pestaña 7)", f"{cnt_alta['413']}")
-            ka3.metric("420-01 (Pestaña 8)", f"{cnt_alta['420']}")
-            ka4.metric("119-00 (Pestaña 9)", f"{cnt_alta['119']}")
+            ka1, ka2, ka3, ka4, ka5, ka6 = st.columns(6)
+            ka1.metric("Total cuentas", f"{cnt_alta['total']}")
+            ka2.metric("413-00", f"{cnt_alta['413']}")
+            ka3.metric("420-01", f"{cnt_alta['420']}")
+            ka4.metric("119-00", f"{cnt_alta['119']}")
+            ka5.metric("119-02 / 400-01-04", f"{cnt_alta.get('119_02', 0) + cnt_alta.get('400_04', 0)}")
+            ka6.metric("Activos CP/LP", f"{cnt_alta.get('activo_cplp', 0)}")
 
             st.markdown("##### Distribución por Cuenta Padre / Plazo")
             resumen_padres = (
@@ -2858,20 +3187,17 @@ def render_auditoria_balanza(db_path=None):
             ca1, ca2, ca3 = st.columns([2, 1, 1])
             with ca1:
                 incluir_padres = st.checkbox(
-                    "Incluir cuentas acumuladoras por plazo (413-00-12..48 y 420-01-12..48)",
+                    "Incluir cuentas acumuladoras por plazo (413-00, 420-01 y 400-01-04 de 12..48 meses)",
                     value=True, key="chk_alta_padres",
                     help="Garantiza que las cuentas padre por plazo existan antes de cargar las subcuentas de contrato."
                 )
             with ca2:
                 fecha_alta_txt = st.date_input("Fecha de alta en catálogo:", value=fecha_balanza, key="dt_alta_cat_txt")
             with ca3:
-                filtro_orig = st.selectbox(
-                    "Filtrar vista:",
-                    ["Todas (3 pestañas)", "413 (Tab 7)", "420-01 (Tab 8)", "119-00 (Tab 9)"],
-                    key="sel_alta_origen"
-                )
+                orig_opts = ["Todas"] + sorted(df_alta['Origen'].unique().tolist())
+                filtro_orig = st.selectbox("Filtrar vista:", orig_opts, key="sel_alta_origen")
 
-            df_alta_show = df_alta if filtro_orig == "Todas (3 pestañas)" else df_alta[df_alta['Origen'] == filtro_orig]
+            df_alta_show = df_alta if filtro_orig == "Todas" else df_alta[df_alta['Origen'] == filtro_orig]
             st.dataframe(
                 df_alta_show[['Origen', 'Codigo', 'Nombre', 'CuentaPadre', 'Plazo', 'TipoTxt', 'AgrupSAT', 'EnBalanza']],
                 use_container_width=True, height=430
