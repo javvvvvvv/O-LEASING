@@ -120,9 +120,12 @@ def obtener_catalogo_cuentas_empresa(db_path):
 
 def _contrato_desde_nombre(nombre):
     """Replica la columna H/F del Excel 'Anexos del Catalogo 413':
-    toma el numero de contrato del NOMBRE de la cuenta (p.ej. 'CONTRATO N.326-02')
-    y lo normaliza a (master 4 digitos, anexo 4 digitos)."""
-    m = re.search(r'(\d{1,4})\s*-\s*(\d{1,4})\s*$', str(nombre or '').strip())
+    toma el numero de contrato del NOMBRE de la cuenta (p.ej. 'CONTRATO N.326-02'
+    o '0774-0001 Cliente') y lo normaliza a (master 4 digitos, anexo 4 digitos)."""
+    txt = str(nombre or '').strip()
+    m = re.search(r'(\d{1,4})\s*-\s*(\d{1,4})\s*$', txt)
+    if not m:
+        m = re.match(r'^(\d{4})\s*-\s*(\d{4})\b', txt)
     if not m:
         return None
     return m.group(1).zfill(4), m.group(2).zfill(4)
@@ -317,7 +320,30 @@ def generar_reclasificacion_413(df_balanza, cuentas_origen=('403', '404', '408')
 COLS_RECLAS = ['Cuenta', 'CuentaFmt', 'Descripcion', 'Cargo', 'Abono', 'Concepto',
                'CuentaOrigen', 'NombreOrigen', 'Saldo', 'CuentaMayorOrigen',
                'CuentaDestino', 'IDContrato', 'Validacion', 'Tipo', 'Accion']
-COLS_CUENTAS_NUEVAS = ['Codigo', 'Nombre', 'CuentaPadre', 'Naturaleza', 'Afectable', 'Contrato']
+COLS_CUENTAS_NUEVAS = ['Codigo', 'CodigoSinGuiones', 'Nombre', 'CuentaPadre', 'Naturaleza', 'Afectable', 'Contrato']
+
+
+def _cuentas_nuevas_desde_poliza(df_poliza, df_balanza, cuenta_padre, naturaleza='Acreedora'):
+    """Extrae las cuentas destino de `df_poliza` que no existen en `df_balanza`."""
+    if df_poliza is None or df_poliza.empty:
+        return pd.DataFrame(columns=COLS_CUENTAS_NUEVAS)
+    existentes = set(df_balanza['cuenta'].astype(str).str.strip()) if df_balanza is not None and not df_balanza.empty else set()
+    nuevas = {}
+    for _, row in df_poliza.iloc[::2].iterrows():
+        cta_dest = str(row.get('CuentaDestino', '')).strip()
+        if not cta_dest or cta_dest.endswith('-0000-0000-00') or cta_dest in existentes or cta_dest in nuevas:
+            continue
+        nom = str(row.get('NombreOrigen', '')).strip() or f"CONTRATO N.{row.get('IDContrato', '')}"
+        nuevas[cta_dest] = {
+            'Codigo': cta_dest,
+            'CodigoSinGuiones': cta_dest.replace('-', ''),
+            'Nombre': nom,
+            'CuentaPadre': cuenta_padre,
+            'Naturaleza': naturaleza,
+            'Afectable': 'SI',
+            'Contrato': row.get('IDContrato', ''),
+        }
+    return pd.DataFrame(list(nuevas.values()), columns=COLS_CUENTAS_NUEVAS)
 
 
 def generar_reclasificacion_420(df_balanza, modo='cargo', rubro='420-01',
@@ -412,7 +438,9 @@ def generar_reclasificacion_420(df_balanza, modo='cargo', rubro='420-01',
         total = round(total + saldo, 2)
         n_mov += 1
         if validacion != 'OK' and cta_destino not in nuevas:
-            nuevas[cta_destino] = {'Codigo': cta_destino, 'Nombre': nombre,
+            nuevas[cta_destino] = {'Codigo': cta_destino,
+                                   'CodigoSinGuiones': cta_destino.replace('-', ''),
+                                   'Nombre': nombre,
                                    'CuentaPadre': f"{prefijo_destino}-0000-0000-00",
                                    'Naturaleza': 'Acreedora', 'Afectable': 'SI',
                                    'Contrato': id_contrato}
@@ -427,6 +455,134 @@ def generar_reclasificacion_420(df_balanza, modo='cargo', rubro='420-01',
     return {'poliza': pd.DataFrame(filas, columns=COLS_RECLAS), 'resumen': resumen,
             'nuevas': pd.DataFrame(list(nuevas.values()), columns=COLS_CUENTAS_NUEVAS),
             'correctas': correctas,
+            'sin_contrato': pd.DataFrame(sin_contrato, columns=['Cuenta', 'Nombre', 'Saldo'])}
+
+
+def generar_reclasificacion_119(df_balanza, modo='cargo', prefijo_origen='400-01-01',
+                                prefijo_destino='119-00-00'):
+    """
+    Reclasifica el ingreso por anticipo (400-01-01) de cada contrato a la 119-00.
+
+    Lee las subcuentas por contrato de 400-01-01 (cuentas 400-01-01-...-...-..)
+    y, por cada una:
+      - se CARGA la subcuenta 400-01-01 del contrato (sale su saldo acreedor)
+      - se ABONA la subcuenta 119-00-00-MMMM-AAAA-00 del mismo contrato (recibe el saldo)
+    (con modo='rojo' la 400-01-01 se abona en rojo en lugar de cargarse).
+
+    El contrato se toma del NOMBRE de la cuenta (ej. 'CONTRATO N.472-03') y, si
+    el codigo de la cuenta trae otro contrato, se marca REVISAR.
+
+    Si la balanza solo trae la cuenta general 400-01-01-0000-0000-00 sin
+    subcuentas por contrato, no hay base para repartir: se regresa
+    `sin_detalle=True` con el saldo general.
+
+    Las cuentas 119 destino que no aparecen en la balanza se listan en `nuevas`.
+
+    Retorna dict: poliza, resumen, nuevas, sin_detalle, saldo_general, sin_contrato.
+    """
+    cuenta_general = f"{prefijo_origen}-0000-0000-00"
+    vacio = {'poliza': pd.DataFrame(columns=COLS_RECLAS), 'resumen': {},
+             'nuevas': pd.DataFrame(columns=COLS_CUENTAS_NUEVAS), 'sin_detalle': False,
+             'saldo_general': None,
+             'sin_contrato': pd.DataFrame(columns=['Cuenta', 'Nombre', 'Saldo'])}
+    if df_balanza is None or df_balanza.empty:
+        return vacio
+
+    def _saldo(rw):
+        return round(float(rw.get('s_act_a', 0) or 0) - float(rw.get('s_act_d', 0) or 0), 2)
+
+    cuentas = df_balanza['cuenta'].astype(str).str.strip()
+    existentes = set(cuentas)
+    g = df_balanza[cuentas == cuenta_general]
+    saldo_general = _saldo(g.iloc[0]) if not g.empty else None
+    vacio['saldo_general'] = saldo_general
+
+    df_fuente = df_balanza[cuentas.str.startswith(prefijo_origen + '-')].copy()
+    df_fuente = df_fuente[df_fuente['cuenta'].astype(str).str.strip() != cuenta_general]
+
+    hojas = []
+    for _, rw in df_fuente.iterrows():
+        p = str(rw['cuenta']).strip().split('-')
+        if len(p) >= 6 and p[4] != '0000':
+            hojas.append(rw)
+    if not hojas:
+        vacio['sin_detalle'] = True
+        return vacio
+
+    _hijas = {}
+    for rw in hojas:
+        p = str(rw['cuenta']).strip().split('-')
+        if p[5] != '00':
+            k = '-'.join(p[:5])
+            _hijas[k] = round(_hijas.get(k, 0.0) + _saldo(rw), 2)
+
+    filas, nuevas, sin_contrato = [], {}, []
+    total = 0.0
+    n_mov = 0
+    n_rev = 0
+    for row in hojas:
+        cta_origen = str(row['cuenta']).strip()
+        partes = cta_origen.split('-')
+        saldo = _saldo(row)
+        if abs(saldo) < 0.01:
+            continue
+        if partes[5] == '00':
+            sh = _hijas.get('-'.join(partes[:5]))
+            if sh is not None and abs(sh - saldo) < 0.01:
+                continue
+        nombre = str(row.get('nombre', '')).strip()
+        por_nombre = _contrato_desde_nombre(nombre)
+        por_codigo_cli = _contrato_desde_codigo(cta_origen)
+        por_codigo_dir = (partes[3].zfill(4), partes[4].zfill(4)) if (
+            len(partes) >= 6 and partes[5] == '00' and partes[3].isdigit() and partes[4].isdigit() and partes[3] != '0000'
+        ) else None
+        por_codigo = por_codigo_dir if (por_nombre and por_codigo_dir == por_nombre) else por_codigo_cli
+        contrato = por_nombre or por_codigo
+        if contrato is None:
+            sin_contrato.append({'Cuenta': cta_origen, 'Nombre': nombre, 'Saldo': saldo})
+            continue
+        id_contrato = f"{contrato[0]}-{contrato[1]}"
+        cta_destino = f"{prefijo_destino}-{contrato[0]}-{contrato[1]}-00"
+        if por_nombre and por_codigo and por_nombre != por_codigo:
+            validacion = (f"REVISAR: nombre {por_nombre[0]}-{por_nombre[1]} "
+                          f"vs código {por_codigo[0]}-{por_codigo[1]}")
+            n_rev += 1
+        elif cta_destino not in existentes:
+            validacion = 'CREAR CUENTA'
+        else:
+            validacion = 'OK'
+
+        mv = _movimientos_reclas(saldo, modo)
+        base = {'Concepto': f"Reclasif anticipo 400-01-01 a 119 {id_contrato}",
+                'CuentaOrigen': cta_origen, 'NombreOrigen': nombre, 'Saldo': saldo,
+                'CuentaMayorOrigen': '400', 'CuentaDestino': cta_destino,
+                'IDContrato': id_contrato, 'Validacion': validacion}
+        filas.append({**base, 'Cuenta': cta_origen.replace('-', ''), 'CuentaFmt': cta_origen,
+                      'Descripcion': f"INGRESOS POR ANTICIPO {nombre}",
+                      'Cargo': mv['o_cargo'], 'Abono': mv['o_abono'], 'Tipo': mv['o_tipo'],
+                      'Accion': f"{mv['o_tipo'].upper()} a 400-01-01 (sale el saldo)"})
+        filas.append({**base, 'Cuenta': cta_destino.replace('-', ''), 'CuentaFmt': cta_destino,
+                      'Descripcion': f"{nombre} (119-00)",
+                      'Cargo': mv['d_cargo'], 'Abono': mv['d_abono'], 'Tipo': mv['d_tipo'],
+                      'Accion': f"{mv['d_tipo'].upper()} a 119-00 (recibe el saldo)"})
+        total = round(total + saldo, 2)
+        n_mov += 1
+        if cta_destino not in existentes and cta_destino not in nuevas:
+            nuevas[cta_destino] = {'Codigo': cta_destino,
+                                   'CodigoSinGuiones': cta_destino.replace('-', ''),
+                                   'Nombre': nombre,
+                                   'CuentaPadre': f"{prefijo_destino}-0000-0000-00",
+                                   'Naturaleza': 'Acreedora', 'Afectable': 'SI',
+                                   'Contrato': id_contrato}
+    resumen = {}
+    if n_mov:
+        dif = round(total - saldo_general, 2) if saldo_general is not None else None
+        resumen['400-01-01'] = {'nombre': 'Ingresos por anticipo a 119-00', 'total': total,
+                                'num_cuentas': n_mov, 'revisar': n_rev,
+                                'saldo_balanza': saldo_general, 'diferencia': dif}
+    return {'poliza': pd.DataFrame(filas, columns=COLS_RECLAS), 'resumen': resumen,
+            'nuevas': pd.DataFrame(list(nuevas.values()), columns=COLS_CUENTAS_NUEVAS),
+            'sin_detalle': False, 'saldo_general': saldo_general,
             'sin_contrato': pd.DataFrame(sin_contrato, columns=['Cuenta', 'Nombre', 'Saldo'])}
 
 
@@ -536,7 +692,8 @@ def generar_excel_reclasificacion(df_poliza, resumen, fecha_str, empresa='', tit
         wn = wb.create_sheet('Alta de cuentas')
         wn['A1'] = 'Cuentas destino que deben darse de alta en el catálogo antes de importar la póliza'
         wn['A1'].font = FONT_SEC_TITLE
-        for ci, h in enumerate(['Código', 'Nombre', 'Cuenta padre', 'Naturaleza', 'Afectable', 'Contrato'], 1):
+        cols_h = ['Código', 'Código sin guiones', 'Nombre', 'Cuenta padre', 'Naturaleza', 'Afectable', 'Contrato']
+        for ci, h in enumerate(cols_h, 1):
             c = wn.cell(3, ci, h)
             c.font = FONT_HDR
             c.fill = FILL_ORANGE
@@ -547,7 +704,7 @@ def generar_excel_reclasificacion(df_poliza, resumen, fecha_str, empresa='', tit
                 c = wn.cell(ri, ci, nr[k])
                 c.font = FONT_BODY
                 c.border = BORDER_THIN
-        for col, w in zip('ABCDEF', [26, 40, 26, 14, 11, 13]):
+        for col, w in zip('ABCDEFG', [26, 22, 40, 26, 14, 11, 13]):
             wn.column_dimensions[col].width = w
 
     if hoja_anexos and not df_poliza.empty and 'Saldo' in df_poliza.columns:
@@ -582,7 +739,7 @@ def generar_excel_reclasificacion(df_poliza, resumen, fecha_str, empresa='', tit
     return buf
 
 
-def generar_excel_reclasificacion_413(df_poliza, resumen, fecha_str, empresa=''):
+def generar_excel_reclasificacion_413(df_poliza, resumen, fecha_str, empresa='', df_cuentas_nuevas=None):
     """Excel de la reclasificacion 403/404/408 -> 413 (ver generar_excel_reclasificacion)."""
     modo_rojo = (not df_poliza.empty) and (df_poliza['Tipo'] == 'Abono en rojo').any()
     if modo_rojo:
@@ -594,7 +751,7 @@ def generar_excel_reclasificacion_413(df_poliza, resumen, fecha_str, empresa='')
     return generar_excel_reclasificacion(
         df_poliza, resumen, fecha_str, empresa,
         titulo='Póliza de Reclasificación 403 / 404 / 408 a Cuenta 413',
-        leyenda=leyenda, hoja_anexos=modo_rojo)
+        leyenda=leyenda, df_cuentas_nuevas=df_cuentas_nuevas, hoja_anexos=modo_rojo)
 
 
 def extraer_rubro_catalogo(cta_str):
@@ -1846,7 +2003,8 @@ def generar_excel_alta_cuentas(df_nuevas, titulo, empresa=''):
     ws['A1'].font = FONT_BRAND
     ws['A2'] = titulo
     ws['A2'].font = FONT_SUBTITLE
-    for ci, h in enumerate(['Código', 'Nombre', 'Cuenta padre', 'Naturaleza', 'Afectable', 'Contrato'], 1):
+    cols_h = ['Código', 'Código sin guiones', 'Nombre', 'Cuenta padre', 'Naturaleza', 'Afectable', 'Contrato']
+    for ci, h in enumerate(cols_h, 1):
         c = ws.cell(4, ci, h)
         c.font = FONT_HDR
         c.fill = FILL_ORANGE
@@ -1857,7 +2015,7 @@ def generar_excel_alta_cuentas(df_nuevas, titulo, empresa=''):
             c = ws.cell(ri, ci, nr[k])
             c.font = FONT_BODY
             c.border = BORDER_THIN
-    for col, w in zip('ABCDEF', [26, 40, 26, 14, 11, 13]):
+    for col, w in zip('ABCDEFG', [26, 22, 40, 26, 14, 11, 13]):
         ws.column_dimensions[col].width = w
     buf = io.BytesIO()
     wb.save(buf)
@@ -1889,7 +2047,7 @@ def _mostrar_movimientos_poliza(st, df, solo_revisar=False):
 
 
 def _descargas_poliza(st, df_pol, resumen, fecha_base, empresa, fecha_corte_str, nombre_base,
-                      titulo, tipo_poliza_txt, leyenda, key, df_nuevas=None):
+                      titulo, tipo_poliza_txt, leyenda, key, df_nuevas=None, hoja_anexos=False):
     """Fecha/numero de poliza + botones Excel, TXT Contpaqi, CSV (y formato de alta de cuentas)."""
     from core.contpaqi import poliza_txt_contpaqi
     cp1, cp2, _cp3 = st.columns([1, 1, 2])
@@ -1902,7 +2060,8 @@ def _descargas_poliza(st, df_pol, resumen, fecha_base, empresa, fecha_corte_str,
     cols = st.columns(n_cols)
     with cols[0]:
         buf = generar_excel_reclasificacion(df_pol, resumen, fecha_corte_str, empresa, titulo=titulo,
-                                            leyenda=leyenda, df_cuentas_nuevas=df_nuevas)
+                                            leyenda=leyenda, df_cuentas_nuevas=df_nuevas,
+                                            hoja_anexos=hoja_anexos)
         st.download_button("Descargar Excel de la póliza", data=buf.getvalue(),
                            file_name=f"{nombre_base}_{m_r}_{y_r}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2055,8 +2214,9 @@ def render_auditoria_balanza(db_path=None):
     n_reclas_413 = len(df_reclas_413) // 2 if not df_reclas_413.empty else 0
 
     n_420 = len(generar_reclasificacion_420(df_bal_inicial)['poliza']) // 2
+    n_119 = len(generar_reclasificacion_119(df_bal_inicial)['poliza']) // 2
 
-    tab_censo, tab_difs, tab_concil, tab_ingresos, tab_lr, tab_liq, tab_reclas, tab_420 = st.tabs([
+    tab_censo, tab_difs, tab_concil, tab_ingresos, tab_lr, tab_liq, tab_reclas, tab_420, tab_119 = st.tabs([
         f"1. Censo y Resumen Ejecutivo [{n_activos}]",
         f"2. Análisis de Diferencias y Causas [{n_con_difs}]",
         f"3. Contratos Conciliados al 100% [{n_censo_conciliados}]",
@@ -2064,7 +2224,8 @@ def render_auditoria_balanza(db_path=None):
         f"5. Cartera en Lenta Recuperación (115-99) [{len(tablas['df_lenta_recuperacion'])}]",
         f"6. Contratos Liquidados [{len(tablas['df_concil_liquidados'])}]",
         f"7. Reclasificación 403/404/408 -> 413 [{n_reclas_413}]",
-        f"8. Corrección Contrato 420-01 [{n_420}]"
+        f"8. Corrección Contrato 420-01 [{n_420}]",
+        f"9. Anticipo 400-01-01 a 119-00 [{n_119}]"
     ])
 
     with tab_censo:
@@ -2243,11 +2404,14 @@ def render_auditoria_balanza(db_path=None):
                 st.success("Control: lo reclasificado coincide al centavo con el saldo de cada cuenta en la balanza; las tres cuentas quedarán en cero.")
             elif difs:
                 st.warning("Control: hay diferencia entre lo reclasificado y el saldo de la cuenta en la balanza. Revisa subcuentas sin contrato o acumulativas.")
-            if any(v.get('sin_413_en_balanza') for v in resumen_reclas_413.values()):
+            nuevas_413 = _cuentas_nuevas_desde_poliza(df_reclas_413, df_bal_inicial, '413-00-00-0000-0000-00', 'Acreedora')
+            if not nuevas_413.empty:
                 st.info(
-                    "La balanza no muestra subcuentas 413-00-00 por contrato (Contpaqi solo lista cuentas con saldo o movimiento). "
-                    "Antes de importar el TXT confirma que estas subcuentas 413 estén dadas de alta en el catálogo."
+                    f"{len(nuevas_413)} subcuenta(s) 413-00-00 no aparecen en la balanza (Contpaqi solo lista cuentas con saldo o movimiento). "
+                    "Antes de importar el TXT confirma o da de alta estas cuentas; descarga abajo el formato de alta."
                 )
+                with st.expander("Cuentas 413-00 a crear (si no existen en catálogo)", expanded=False):
+                    st.dataframe(nuevas_413, use_container_width=True, hide_index=True)
 
             # --- Tabla detallada de movimientos ---
             st.markdown("##### Movimientos de la Póliza de Reclasificación")
@@ -2255,70 +2419,18 @@ def render_auditoria_balanza(db_path=None):
             _mostrar_movimientos_poliza(st, df_reclas_413, solo_revisar)
 
             st.markdown("---")
-
-            cp1, cp2, _cp3 = st.columns([1, 1, 2])
-            with cp1:
-                fecha_pol_reclas = st.date_input("Fecha de la póliza:", value=fecha_balanza, key="dt_pol_reclas_413")
-            with cp2:
-                num_pol_reclas = st.number_input("Número de póliza (Diario):", min_value=1, value=1, step=1, key="num_pol_reclas_413")
-
-            # --- Descargas ---
-            col_dl_r1, col_dl_r2, col_dl_r3 = st.columns(3)
-
-            with col_dl_r1:
-                # Excel institucional
-                buf_excel = generar_excel_reclasificacion_413(
-                    df_reclas_413, resumen_reclas_413,
-                    fecha_str=fecha_corte_sis_str,
-                    empresa=meta_inicial.get('empresa', '')
-                )
-                y_r, m_r = fecha_corte_sis_str.split('-')[:2]
-                fname_excel = f"Poliza_Reclasificacion_413_{m_r}_{y_r}.xlsx"
-                st.download_button(
-                    label="Descargar Excel de Reclasificación",
-                    data=buf_excel.getvalue(),
-                    file_name=fname_excel,
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    type="primary",
-                    use_container_width=True,
-                    key="btn_dl_reclas_xlsx"
-                )
-
-            with col_dl_r2:
-                # TXT Contpaqi
-                from core.contpaqi import poliza_txt_contpaqi
-                df_para_txt = df_reclas_413[['Cuenta', 'Descripcion', 'Cargo', 'Abono', 'Concepto']].copy()
-                try:
-                    txt_bytes = poliza_txt_contpaqi(
-                        df_para_txt,
-                        tipo_poliza="RECLASIFICACION 403/404/408 A 413",
-                        fecha_poliza=fecha_pol_reclas.strftime("%Y-%m-%d"),
-                        numero_poliza=int(num_pol_reclas)
-                    )
-                    fname_txt = f"Poliza_Reclasificacion_413_{m_r}_{y_r}.txt"
-                    st.download_button(
-                        label="Descargar TXT Contpaqi",
-                        data=txt_bytes,
-                        file_name=fname_txt,
-                        mime="text/plain",
-                        use_container_width=True,
-                        key="btn_dl_reclas_txt"
-                    )
-                except Exception as e_txt:
-                    st.error(f"Error al generar TXT Contpaqi: {e_txt}")
-
-            with col_dl_r3:
-                # CSV simple
-                csv_data = df_reclas_413[['CuentaFmt', 'Descripcion', 'Accion', 'Cargo', 'Abono', 'IDContrato', 'Validacion']].to_csv(index=False).encode('utf-8-sig')
-                fname_csv = f"Poliza_Reclasificacion_413_{m_r}_{y_r}.csv"
-                st.download_button(
-                    label="Descargar CSV",
-                    data=csv_data,
-                    file_name=fname_csv,
-                    mime="text/csv",
-                    use_container_width=True,
-                    key="btn_dl_reclas_csv"
-                )
+            if modo_413 == 'rojo':
+                ley_413 = ['ABONO EN ROJO (importe negativo) a cada subcuenta 403 / 404 / 408: sale su saldo y queda en cero.',
+                           'ABONO normal a la subcuenta 413-00-00 del mismo contrato: recibe el saldo.']
+            else:
+                ley_413 = ['CARGO a cada subcuenta 403 / 404 / 408: sale su saldo y queda en cero.',
+                           'ABONO a la subcuenta 413-00-00 del mismo contrato: recibe el saldo.']
+            _descargas_poliza(
+                st, df_reclas_413, resumen_reclas_413, fecha_balanza, meta_inicial.get('empresa', ''),
+                fecha_corte_sis_str, "Poliza_Reclasificacion_413",
+                "Póliza de Reclasificación 403 / 404 / 408 a Cuenta 413", "RECLASIFICACION 403/404/408 A 413",
+                ley_413, key="413", df_nuevas=nuevas_413, hoja_anexos=(modo_413 == 'rojo')
+            )
 
 
     # =========================================================================
@@ -2391,4 +2503,90 @@ def render_auditoria_balanza(db_path=None):
                 fecha_corte_sis_str, "Poliza_Correccion_420_01",
                 "Póliza de Corrección de Contrato en 420-01", "CORRECCION CONTRATO 420-01",
                 ley_420, key="420", df_nuevas=res_420['nuevas']
+            )
+
+
+    # =========================================================================
+    # TAB 9 — RECLASIFICACIÓN 400-01-01 (INGRESOS POR ANTICIPO) -> 119-00
+    # =========================================================================
+    with tab_119:
+        st.markdown("#### Reclasificación del Anticipo: 400-01-01 a 119-00 por Contrato")
+        st.caption(
+            "Pasa el saldo de cada subcuenta de contrato de 400-01-01 (Ingresos por Anticipo) a la cuenta "
+            "119-00-00-MMMM-AAAA-00 del mismo contrato. Si la cuenta 119 del contrato no existe, queda en el formato de alta."
+        )
+        modo_sel_119 = st.radio(
+            "Cómo sale el saldo de la 400-01-01:",
+            ["Cargo normal", "Abono en rojo (importe negativo)"],
+            horizontal=True, key="rad_modo_119"
+        )
+        modo_119 = 'cargo' if modo_sel_119 == "Cargo normal" else 'rojo'
+        res_119 = generar_reclasificacion_119(df_bal_inicial, modo=modo_119)
+        df_119 = res_119['poliza']
+
+        if modo_119 == 'cargo':
+            st.markdown(
+                "**Qué se carga y qué se abona:** se **CARGA** la subcuenta 400-01-01 de cada contrato (sale su saldo) "
+                "y se **ABONA** la subcuenta 119-00-00-MMMM-AAAA-00 del mismo contrato (recibe el saldo)."
+            )
+        else:
+            st.markdown(
+                "**Qué se carga y qué se abona:** se **ABONA EN ROJO** la subcuenta 400-01-01 de cada contrato "
+                "y se **ABONA** la subcuenta 119-00-00-MMMM-AAAA-00 del mismo contrato. No hay cargos."
+            )
+
+        if res_119['sin_detalle']:
+            sg = res_119['saldo_general']
+            st.warning(
+                "Esta balanza solo trae la cuenta general 400-01-01-0000-0000-00"
+                + (f" con saldo ${sg:,.2f}" if sg is not None else "")
+                + " y no tiene subcuentas por contrato, así que no hay base para repartir el saldo. "
+                  "Sube la balanza que sí trae el detalle por contrato (por ejemplo la de octubre)."
+            )
+        elif df_119.empty:
+            st.info("No hay subcuentas 400-01-01 con saldo para reclasificar.")
+        else:
+            info119 = res_119['resumen'].get('400-01-01', {})
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Contratos a reclasificar", f"{len(df_119) // 2}")
+            k2.metric("Cuentas 119 a crear", f"{len(res_119['nuevas'])}")
+            k3.metric("Para revisar", f"{info119.get('revisar', 0)}")
+            k4.metric("Importe a pasar a 119", f"${info119.get('total', 0):,.2f}")
+            dif119 = info119.get('diferencia')
+            if dif119 is not None:
+                if abs(dif119) < 0.01:
+                    st.success("Control: la suma por contrato coincide al centavo con el saldo de 400-01-01 en la balanza.")
+                else:
+                    st.warning(
+                        f"Control: la suma por contrato (${info119['total']:,.2f}) difiere del saldo de 400-01-01 en la "
+                        f"balanza (${info119['saldo_balanza']:,.2f}) por ${dif119:+,.2f}."
+                    )
+            if info119.get('revisar'):
+                st.warning("Hay subcuentas con el contrato del nombre distinto al del código; se usó el del nombre. Revisa la columna Validación.")
+            if not res_119['sin_contrato'].empty:
+                st.warning(f"{len(res_119['sin_contrato'])} subcuenta(s) sin número de contrato en el nombre; no se incluyeron.")
+                st.dataframe(res_119['sin_contrato'], use_container_width=True, hide_index=True)
+            if not res_119['nuevas'].empty:
+                st.warning(
+                    f"{len(res_119['nuevas'])} cuenta(s) 119-00 no existen en la balanza. Dalas de alta en el catálogo "
+                    "antes de importar la póliza; descarga abajo el formato de alta."
+                )
+                with st.expander("Cuentas 119-00 a crear", expanded=False):
+                    st.dataframe(res_119['nuevas'], use_container_width=True, hide_index=True)
+
+            st.markdown("##### Movimientos de la póliza")
+            solo_rev_119 = st.checkbox("Mostrar solo subcuentas para revisar o crear", key="chk_119_revisar")
+            _mostrar_movimientos_poliza(st, df_119, solo_rev_119)
+            st.markdown("---")
+            if modo_119 == 'cargo':
+                ley_119 = ['CARGO a la subcuenta 400-01-01 de cada contrato: sale su saldo.',
+                           'ABONO a la subcuenta 119-00-00-MMMM-AAAA-00 del mismo contrato: recibe el saldo.']
+            else:
+                ley_119 = ['ABONO EN ROJO a la subcuenta 400-01-01 de cada contrato: sale su saldo.',
+                           'ABONO a la subcuenta 119-00-00-MMMM-AAAA-00 del mismo contrato: recibe el saldo.']
+            _descargas_poliza(
+                st, df_119, res_119['resumen'], fecha_balanza, meta_inicial.get('empresa', ''),
+                fecha_corte_sis_str, "Poliza_Anticipo_400_a_119",
+                "Póliza de Reclasificación de Anticipo 400-01-01 a 119-00", "RECLASIFICACION ANTICIPO A 119",
+                ley_119, key="119", df_nuevas=res_119['nuevas']
             )
