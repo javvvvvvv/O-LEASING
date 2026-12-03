@@ -8697,7 +8697,7 @@ try:
                                 ID_Contrato=id_c, Cliente=cliente, Vehiculo=vehiculo,
                                 Fecha_Alta=fa, Fecha_Vencimiento=fa+relativedelta(months=pl),
                                 Valor_Sin_IVA=v_sin_iva, Mensualidad_Sin_IVA=rn_sin_iva, Plazo=pl,
-                                Comision_Apertura_Pct=pc, Comision_Monto=v_sin_iva*pc/100,
+                                Comision_Apertura_Pct=pc, Comision_Monto=(v_sin_iva*pc/100)/1.16,
                                 Anticipo_Pct=pa, Anticipo_Monto=v_sin_iva*pa/100,
                                 Residual_Pct=pr, Residual_Monto=v_sin_iva*pr/100,
                                 Tasa_Calculada=0.0, Estatus=est, Fecha_Baja=fb,
@@ -8731,7 +8731,7 @@ try:
                             ct=dict(ID_Contrato=id_c,Cliente=cliente,Vehiculo=vehiculo,
                                     Fecha_Alta=pd.to_datetime(fa),Fecha_Vencimiento=pd.to_datetime(fa)+relativedelta(months=int(plazo)),
                                     Valor_Sin_IVA=v,Mensualidad_Sin_IVA=renta,Plazo=int(plazo),
-                                    Comision_Apertura_Pct=pcn,Comision_Monto=v*pcn/100,Anticipo_Pct=pan,Anticipo_Monto=v*pan/100,
+                                    Comision_Apertura_Pct=pcn,Comision_Monto=(v*pcn/100)/1.16,Anticipo_Pct=pan,Anticipo_Monto=v*pan/100,
                                     Residual_Pct=prn,Residual_Monto=v*prn/100,Tasa_Calculada=0.0,Estatus=est,Fecha_Baja=fb,
                                     residual_transferred=0,Nivel_Morosidad=nm)
                             guardar(ct); st.success("Guardado.")
