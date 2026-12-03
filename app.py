@@ -7290,6 +7290,7 @@ GRUPOS = {
         "Facturación de Intereses",
         "Conciliación de Facturas",
         "Auditoría de Balanza (Contpaqi)",
+        "Dictamen Técnico NIF D-5",
         "Cierre y Conciliación Mensual",
         "Comparar Analíticas",
         "Tablas de Amortización",
@@ -7339,6 +7340,7 @@ DESCRIPCIONES = {
     "Facturación de Intereses": "Genera y administra la facturación de los intereses cobrados.",
     "Conciliación de Facturas": "Concilia las facturas CFDI recibidas contra tus contratos registrados.",
     "Auditoría de Balanza (Contpaqi)": "Auditoría integral y conciliación contrato por contrato de la Balanza de Comprobación Contpaqi vs leasing.db con reporte descargable en Excel.",
+    "Dictamen Técnico NIF D-5": "Matriz de cálculo en Excel con fórmulas vivas, integración contable (póliza de alta, 115/125, 208/228, 114-01/126), diagnóstico de superposición del residual y confirmación escrita NIF D-5 por contrato.",
     "Cierre y Conciliación Mensual": "Resumen ejecutivo mensual de movimientos, facturación, cobranza y pólizas para cierre de mes contable con exportación PDF.",
     "Comparar Analíticas": "Sube las analíticas contables del contador y compáralas contra lo que el sistema esperaba, con sugerencia de póliza de ajuste.",
     "Tablas de Amortización": "Consulta la tabla de amortización completa de cualquier contrato.",
@@ -11393,6 +11395,13 @@ try:
         importlib.reload(reports.auditoria_balanza)
         from reports.auditoria_balanza import render_auditoria_balanza
         render_auditoria_balanza(db_path=get_db_path())
+
+    elif menu == "Dictamen Técnico NIF D-5":
+        import importlib
+        import reports.dictamen_contrato_nif
+        importlib.reload(reports.dictamen_contrato_nif)
+        from reports.dictamen_contrato_nif import render_dictamen_contrato_nif
+        render_dictamen_contrato_nif(db_path=get_db_path())
 
     elif menu == "Conciliación de Facturas":
         try:
