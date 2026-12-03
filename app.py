@@ -8143,20 +8143,25 @@ try:
             vpr = vp_res(res, t, pl) if res > 0 and pl > 0 and t > 0 else 0.0
             inv_rentas = max(round(inv - vpr, 4), 0.0)
 
-            # Tablas de calculo
-            dfa = pd.DataFrame()
-            if inv_rentas > 0 and pl > 0:
-                dfa, icp_r, ilp_r, _, _ = calc_rent_amort(inv_rentas, r_m, pl, t)
-                dfa = dfa.copy()
-                dfa['Fecha'] = dfa['Mes'].apply(lambda m: (fa + relativedelta(months=m)).strftime('%Y-%m'))
-                dfa.rename(columns={'Saldo':'Saldo_Fin'}, inplace=True)
-
+            # Tablas de calculo alineadas a contabilidad (corrida integral + residual a VP)
             dfr = pd.DataFrame()
             if res > 0 and pl > 0:
                 dfr = calc_res_amort(round(vpr, 4), t, pl).copy()
-                dfr['Fecha'] = dfr['Mes'].apply(lambda m: (fa + relativedelta(months=m)).strftime('%Y-%m'))
+                dfr['Fecha'] = dfr['Mes'].apply(lambda m: (fa + relativedelta(months=m - 1)).strftime('%Y-%m-%d'))
                 dfr['Residual_Pactado'] = res
                 dfr['VP_Residual']      = round(vpr, 4)
+
+            dfa = pd.DataFrame()
+            if inv > 0 and pl > 0:
+                dfa_raw, icp_r, ilp_r, _, _ = calc_amort(round(inv, 4), round(r_m, 4), round(res, 4), pl, t)
+                dfa = dfa_raw.copy()
+                dfa['Fecha'] = dfa['Mes'].apply(lambda m: (fa + relativedelta(months=m - 1)).strftime('%Y-%m-%d'))
+                dfa['Renta'] = dfa['Interes'] + dfa['Capital']
+                dfa['IVA'] = dfa['Renta'] * 0.16
+                dfa['Renta_IVA'] = dfa['Renta'] + dfa['IVA']
+                dfa['Saldo_Ini'] = [inv] + list(dfa['Saldo'].iloc[:-1])
+                _res_cxc_col = dfr['Saldo_Fin'].values if (not dfr.empty and len(dfr) == len(dfa)) else [0.0] * len(dfa)
+                dfa['Saldo_Fin'] = (inv - dfa['Capital'].cumsum() - _res_cxc_col).clip(lower=0.0).round(2)
 
             # Evaluacion de corte por baja anticipada
             fecha_baja_ec = None
@@ -8237,25 +8242,27 @@ try:
                             )
 
                         mes_hoy = date.today().strftime('%Y-%m')
-                        mes_act = dfa_view[dfa_view['Fecha'] <= mes_hoy]
-                        mes_prox = dfa_view[dfa_view['Fecha'] > mes_hoy]
+                        _fechas_ym = dfa_view['Fecha'].astype(str).str[:7]
+                        mes_act = dfa_view[_fechas_ym <= mes_hoy]
+                        mes_prox = dfa_view[_fechas_ym > mes_hoy]
                         capital_amort = mes_act['Capital'].sum() if not mes_act.empty else 0.0
-                        capital_pend  = max(round(inv_rentas - capital_amort, 2), 0.0)
+                        capital_pend  = max(round(dfa_view['Capital'].sum() - capital_amort, 2), 0.0)
                         saldo_actual  = mes_act['Saldo_Fin'].iloc[-1] if not mes_act.empty else inv_rentas
 
                         pa1,pa2,pa3 = st.columns(3)
-                        pa1.metric("Capital de rentas amortizado", f"${capital_amort:,.2f}")
-                        pa2.metric("Saldo vigente de rentas", f"${saldo_actual:,.2f}", help="Disminuye con cada mensualidad y llega exactamente a $0.00 al mes del plazo.")
-                        pa3.metric("Capital de rentas pendiente", f"${capital_pend:,.2f}")
+                        pa1.metric("Capital amortizado", f"${capital_amort:,.2f}")
+                        pa2.metric("Saldo insoluto vigente", f"${saldo_actual:,.2f}", help="Inversión neta menos capital acumulado y saldo CxC residual; llega exactamente a $0.00 al final del plazo.")
+                        pa3.metric("Capital pendiente por amortizar", f"${capital_pend:,.2f}")
 
                         fig_a = go.Figure()
-                        fig_a.add_trace(go.Bar(x=dfa_view['Fecha'], y=dfa_view['Capital'], name='Capital Rentas', marker_color=C_PASTEL['primary']))
-                        fig_a.add_trace(go.Bar(x=dfa_view['Fecha'], y=dfa_view['Interes'], name='Interés Rentas', marker_color=C_PASTEL['accent']))
-                        fig_a.add_trace(go.Scatter(x=dfa_view['Fecha'], y=dfa_view['Saldo_Fin'], name='Saldo Rentas (Termina en $0.00)', mode='lines+markers',
+                        fig_a.add_trace(go.Bar(x=dfa_view['Fecha'], y=dfa_view['Capital'], name='Capital', marker_color=C_PASTEL['primary']))
+                        fig_a.add_trace(go.Bar(x=dfa_view['Fecha'], y=dfa_view['Interes'], name='Interés', marker_color=C_PASTEL['accent']))
+                        fig_a.add_trace(go.Scatter(x=dfa_view['Fecha'], y=dfa_view['Saldo_Fin'], name='Saldo Insoluto (Termina en $0.00)', mode='lines+markers',
                             line=dict(color=C_PASTEL['success'], width=2.5), yaxis='y2'))
                         
-                        if mes_hoy in list(dfa_view['Fecha'].values):
-                            idx_hoy = list(dfa_view['Fecha'].values).index(mes_hoy)
+                        _ym_list = list(_fechas_ym.values)
+                        if mes_hoy in _ym_list:
+                            idx_hoy = _ym_list.index(mes_hoy)
                             fig_a.add_shape(type='line', x0=idx_hoy-0.5, x1=idx_hoy-0.5, y0=0, y1=1, xref='x', yref='paper',
                                 line=dict(color=C['gold'], width=2, dash='dash'))
                             fig_a.add_annotation(x=idx_hoy, y=1.04, xref='x', yref='paper', text='Hoy', showarrow=False, font=dict(color=C['gold'], size=11))
@@ -8280,9 +8287,11 @@ try:
                         fig_a = sfig(fig_a, h=350)
                         st.plotly_chart(fig_a, width='stretch', key=f"pc_007_{sel_ec}", use_container_width=True)
 
-                        cols_a = ['Fecha','Mes','Saldo_Ini','Renta','Interes','Capital','Saldo_Fin']
-                        fmt_a  = {c:'${:,.2f}' for c in ['Saldo_Ini','Renta','Interes','Capital','Saldo_Fin']}
-                        _styler_a = dfa_view[cols_a].style.format(fmt_a)
+                        cols_a = ['Fecha','Mes','Interes','Capital','Renta','IVA','Renta_IVA','Saldo_Fin']
+                        fmt_a  = {c:'${:,.2f}' for c in ['Interes','Capital','Renta','IVA','Renta_IVA','Saldo_Fin']}
+                        _styler_a = dfa_view[cols_a].rename(columns={'Renta_IVA':'Renta + IVA','Saldo_Fin':'Saldo Insoluto'}).style.format(
+                            {c:'${:,.2f}' for c in ['Interes','Capital','Renta','IVA','Renta + IVA','Saldo Insoluto']}
+                        )
                         if mes_corte_ec is not None:
                             _styler_a = _styler_a.set_properties(
                                 subset=pd.IndexSlice[[dfa_view.index[-1]], :],
@@ -8290,9 +8299,10 @@ try:
                             )
                         st.dataframe(_styler_a, width='stretch', height=300, key=f"df_008_{sel_ec}")
 
-                        buf_ea = excel_con_formato({'Amort_Rentas': dfa_view[cols_a]},
-                            currency_cols=['Saldo_Ini','Renta','Interes','Capital','Saldo_Fin'])
-                        st.download_button("Descargar Tabla de Rentas (Excel)", buf_ea, f"amort_rentas_{sel_ec}.xlsx", key=f"dl_amort_{sel_ec}")
+                        from reports.estado_cuenta_excel import generar_estado_cuenta_excel
+                        _emp_ec_btn = st.session_state.get('_nombre_empresa') or get_cfg('nombre_empresa') or 'LEASY ARRENDAMIENTOS S.A. DE C.V.'
+                        buf_ea = generar_estado_cuenta_excel(row.to_dict(), empresa=_emp_ec_btn)
+                        st.download_button("Descargar Corrida Formulada (Excel 1 Hoja)", buf_ea, f"estado_cuenta_{sel_ec}.xlsx", key=f"dl_amort_{sel_ec}")
                     else:
                         st.info("Inversión de rentas cero — sin tabla de amortización.")
 
@@ -8471,52 +8481,24 @@ try:
                         st.caption("Sin otros contratos registrados para este cliente.")
 
             st.markdown("---")
-            if st.button("Exportar estado de cuenta completo (Excel)", width='stretch'):
-                _hojas_ec = {}
-                _hojas_ec['Datos Generales'] = pd.DataFrame([{
-                    'Campo': k, 'Valor': str(row.get(k,''))
-                } for k in ['ID_Contrato','Cliente','Vehiculo','Estatus','Fecha_Alta',
-                             'Fecha_Vencimiento','Plazo','Valor_Sin_IVA','Anticipo_Monto',
-                             'Mensualidad_Sin_IVA','Residual_Monto','Tasa_Calculada',
-                             'Nivel_Morosidad','Fecha_Excl_Poliza','Motivo_Excl_Poliza']
-                ])
-                if not dfa.empty:
-                    _hojas_ec['Amort Rentas'] = dfa[['Fecha','Mes','Saldo_Ini','Renta','Interes','Capital','Saldo_Fin']]
-                if not dfr.empty:
-                    _hojas_ec['Acum Residual'] = dfr[['Fecha','Mes','VP_Residual','Saldo_Ini','Interes','Saldo_Fin','Residual_Pactado']]
-                df_an_exp = obtener_anotaciones(id_c=sel_ec)
-                if not df_an_exp.empty:
-                    _hojas_ec['Anotaciones'] = df_an_exp
-                df_ev_exp = obtener_eventos_especiales(id_c=sel_ec)
-                if not df_ev_exp.empty:
-                    _hojas_ec['Eventos Especiales'] = df_ev_exp
-                _hojas_ec['Resumen y Conciliacion'] = pd.DataFrame([
-                    {'Concepto':'Cartera Total de Rentas','Monto':cartera_total_rentas},
-                    {'Concepto':'Rentas Cobradas a la Fecha','Monto':rentas_cobradas},
-                    {'Concepto':'Rentas Pendientes por Cobrar','Monto':rentas_remanentes},
-                    {'Concepto':'Capital Inicial de Rentas','Monto':inv_rentas},
-                    {'Concepto':'Capital de Rentas Amortizado','Monto':cap_amort_rentas},
-                    {'Concepto':'Saldo Vigente de Rentas (llega a $0.00)','Monto':sal_vigente_rentas},
-                    {'Concepto':'Residual Pactado (Aparte)','Monto':res},
-                    {'Concepto':'VP Inicial del Residual','Monto':vpr},
-                    {'Concepto':'Deuda Global Exigible Hoy (Rentas + Residual)','Monto':sal_vigente_rentas + res},
-                ])
-                if filas_cat:
-                    _hojas_ec['Cuentas Contpaqi'] = pd.DataFrame(filas_cat)
-
-                buf_ec = excel_con_formato(
-                    _hojas_ec,
-                    currency_cols={
-                        'Amort Rentas': ['Saldo_Ini','Renta','Interes','Capital','Saldo_Fin'],
-                        'Acum Residual': ['VP_Residual','Saldo_Ini','Interes','Saldo_Fin','Residual_Pactado'],
-                        'Resumen y Conciliacion': ['Monto'],
-                        'Eventos Especiales': ['Valor_Recuperable','Monto_Reclamado','Monto_Confirmado'],
-                    },
+            if st.button("Exportar estado de cuenta formulado (Excel 1 Hoja)", width='stretch'):
+                import importlib
+                import reports.estado_cuenta_excel
+                importlib.reload(reports.estado_cuenta_excel)
+                from reports.estado_cuenta_excel import generar_estado_cuenta_excel
+                _emp_ec_exp = st.session_state.get('_nombre_empresa') or get_cfg('nombre_empresa') or get_empresa_actual().get('nombre', 'LEASY ARRENDAMIENTOS S.A. DE C.V.')
+                if not _emp_ec_exp or str(_emp_ec_exp).strip().lower() == 'mi empresa':
+                    _emp_ec_exp = 'LEASY ARRENDAMIENTOS S.A. DE C.V.'
+                buf_ec = generar_estado_cuenta_excel(
+                    row.to_dict(),
+                    empresa=_emp_ec_exp,
+                    filas_cuentas=filas_cat if filas_cat else None,
                 )
                 st.download_button(
-                    "Descargar Excel completo",
+                    "Descargar Estado de Cuenta (Excel 1 Hoja con Fórmulas)",
                     buf_ec,
                     f"estado_cuenta_{sel_ec}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     key="ec_download"
                 )
 
