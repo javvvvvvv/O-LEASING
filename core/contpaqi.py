@@ -31,13 +31,24 @@ Si algún día aparece un caso (otro tipo de póliza, otra empresa) con un
 layout distinto, lo correcto es repetir el mismo proceso: conseguir un TXT
 de muestra real y ajustar aquí — nunca adivinar un campo nuevo.
 """
+import unicodedata
 import uuid as _uuid
 
 import pandas as pd
 
 
-def _pad(texto, ancho: int) -> str:
-    return str(texto or "")[:ancho].ljust(ancho)
+def _sanitizar_ascii(texto) -> str:
+    """Elimina acentos y caracteres no-ASCII para que el ancho fijo en bytes
+    nunca se recorra al transferir o abrir el TXT entre equipos (evita el error
+    de formato de GUID en Contpaqi)."""
+    s = str(texto or "").replace("\r", " ").replace("\n", " ")
+    norm = unicodedata.normalize("NFKD", s)
+    return "".join(ch for ch in norm if 32 <= ord(ch) < 127)
+
+
+def _pad(texto, ancho: int, ascii_safe: bool = False) -> str:
+    txt = _sanitizar_ascii(texto) if ascii_safe else str(texto or "")
+    return txt[:ancho].ljust(ancho)
 
 
 def _num_txt(valor, ancho: int) -> str:
@@ -62,13 +73,16 @@ def poliza_txt_contpaqi(
     fecha_poliza,
     numero_poliza: int = 1,
     generador_uuid=None,
+    ascii_safe: bool = True,
 ) -> bytes:
     """Arma el TXT completo (encabezado + un renglón por movimiento).
 
     `generador_uuid` es inyectable solo para pruebas (para poder fijar
     los UUID y comparar el archivo completo contra la muestra real,
     carácter por carácter); en uso normal se deja en None y usa
-    uuid.uuid4() de verdad."""
+    uuid.uuid4() de verdad.
+    `ascii_safe=True` (por defecto) elimina acentos para garantizar 185/272 bytes
+    exactos sin importar la codificación del equipo donde se importe."""
     gen = generador_uuid or (lambda: _uuid.uuid4())
     fecha_str = pd.Timestamp(fecha_poliza).strftime("%Y%m%d")
     concepto_poliza = CONCEPTOS_POLIZA.get(tipo_poliza, tipo_poliza.upper())
@@ -76,7 +90,7 @@ def poliza_txt_contpaqi(
     linea_p = (
         "P  " + fecha_str + "    " + "3" + "   "
         + str(int(numero_poliza)).rjust(7, "0") + " 1 0" + " " * 10
-        + _pad(concepto_poliza, 101) + "11 0 0 "
+        + _pad(concepto_poliza, 101, ascii_safe=ascii_safe) + "11 0 0 "
         + str(gen()).upper() + " "
     )
 
@@ -87,11 +101,11 @@ def poliza_txt_contpaqi(
         es_cargo = cargo > 0
         monto = cargo if es_cargo else abono
         linea_m = (
-            "M1 " + _pad(r["Cuenta"], 17) + " " * 14
-            + _pad(r.get("Concepto", ""), 31)
+            "M1 " + _pad(r["Cuenta"], 17, ascii_safe=ascii_safe) + " " * 14
+            + _pad(r.get("Concepto", ""), 31, ascii_safe=ascii_safe)
             + ("0" if es_cargo else "1") + " " + _num_txt(monto, 21)
             + "0" + " " * 10 + "0.0" + " " * 18
-            + _pad(r.get("Descripcion", ""), 106)
+            + _pad(r.get("Descripcion", ""), 106, ascii_safe=ascii_safe)
             + str(gen()).upper() + " " + fecha_str + " "
         )
         lineas.append(linea_m)

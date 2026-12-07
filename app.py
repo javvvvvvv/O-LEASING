@@ -8673,7 +8673,36 @@ try:
                                         except: pass
                                 return 0.0
                             
+                            def safe_money(cols_posibles):
+                                for col in cols_posibles:
+                                    if col in r and str(r[col]).strip() != '':
+                                        val = str(r[col]).replace('$','').replace(',','').strip()
+                                        try:
+                                            v_f = float(val)
+                                            if v_f > 0:
+                                                return v_f
+                                        except: pass
+                                return 0.0
+
+                            # Comision por apertura: SIEMPRE almacenar SIN IVA en BD
+                            com_sin_iva_col = safe_money(['COMISION SIN IVA', 'COMISION_SIN_IVA', 'COMISION APERTURA SIN IVA'])
+                            com_con_iva_col = safe_money(['COMISION CON IVA', 'COMISION_CON_IVA', 'COMISION APERTURA', 'COMISION POR APERTURA', 'MONTO COMISION', 'COMISION ($)'])
                             pc = safe_pct(['% COMISION', 'COMISION %', 'COMISION'])
+                            if com_sin_iva_col > 0:
+                                com_monto_sin_iva = com_sin_iva_col
+                                if pc == 0.0 and v_sin_iva > 0:
+                                    pc = round((com_monto_sin_iva * 1.16 / v_sin_iva) * 100, 4)
+                            elif com_con_iva_col > 0:
+                                com_monto_sin_iva = com_con_iva_col / 1.16
+                                if pc == 0.0 and v_sin_iva > 0:
+                                    pc = round((com_con_iva_col / v_sin_iva) * 100, 4)
+                            elif pc > 25.0:
+                                # Si la columna COMISION traia un monto en pesos (con IVA) en vez de porcentaje
+                                com_monto_sin_iva = pc / 1.16
+                                pc = round((pc / v_sin_iva) * 100, 4) if v_sin_iva > 0 else 0.0
+                            else:
+                                com_monto_sin_iva = (v_sin_iva * pc / 100.0) / 1.16
+
                             pa = safe_pct(['% ANTICIPO', 'ANTICIPO %', 'ANTICIPO'])
                             
                             # Residual
@@ -8697,7 +8726,7 @@ try:
                                 ID_Contrato=id_c, Cliente=cliente, Vehiculo=vehiculo,
                                 Fecha_Alta=fa, Fecha_Vencimiento=fa+relativedelta(months=pl),
                                 Valor_Sin_IVA=v_sin_iva, Mensualidad_Sin_IVA=rn_sin_iva, Plazo=pl,
-                                Comision_Apertura_Pct=pc, Comision_Monto=(v_sin_iva*pc/100)/1.16,
+                                Comision_Apertura_Pct=pc, Comision_Monto=com_monto_sin_iva,
                                 Anticipo_Pct=pa, Anticipo_Monto=v_sin_iva*pa/100,
                                 Residual_Pct=pr, Residual_Monto=v_sin_iva*pr/100,
                                 Tasa_Calculada=0.0, Estatus=est, Fecha_Baja=fb,
@@ -8795,15 +8824,17 @@ try:
                     v=st.number_input("Valor sin IVA",value=float(row['Valor_Sin_IVA']),min_value=0.01); r=st.number_input("Renta",value=float(row['Mensualidad_Sin_IVA']))
                     pl=st.number_input("Plazo",value=int(row['Plazo']),min_value=1); pa=st.number_input("% Anticipo",value=float(row['Anticipo_Pct']))
                     pr_=st.number_input("% Residual",value=float(row['Residual_Pct']))
+                    pc_=st.number_input("% Comisión (se desglosa IVA 16% automáticamente)",value=float(row.get('Comision_Apertura_Pct') or 0.0),min_value=0.0,step=0.25)
                     nm=st.selectbox("Nivel Morosidad",[0,1,2,3,4],index=int(row.get('Nivel_Morosidad',0)),
                                      format_func=lambda x:{0:"0-Al corriente",1:"1-Atraso",2:"2-Convenio",3:"3-Devuelve no paga",4:"4-Judicial"}[x])
                     fb_a=row['Fecha_Baja'] if pd.notnull(row['Fecha_Baja']) else None
                     fb=st.date_input("Fecha de Baja",value=fb_a)
                     if st.form_submit_button("Actualizar"):
-                        ant=v*pa/100; res_m=v*pr_/100; inv_=v-ant; est_='BAJA' if fb else row['Estatus']
+                        ant=v*pa/100; res_m=v*pr_/100; com_m=(v*pc_/100)/1.16; inv_=v-ant; est_='BAJA' if fb else row['Estatus']
                         upd=row.to_dict(); upd.update(Cliente=cli,Vehiculo=veh,Fecha_Alta=pd.to_datetime(fa),
                             Fecha_Vencimiento=pd.to_datetime(fa)+relativedelta(months=int(pl)),
                             Valor_Sin_IVA=v,Mensualidad_Sin_IVA=r,Plazo=int(pl),Anticipo_Pct=pa,Anticipo_Monto=ant,
+                            Comision_Apertura_Pct=pc_,Comision_Monto=com_m,
                             Residual_Pct=pr_,Residual_Monto=res_m,Tasa_Calculada=calc_tasa(int(pl),r,inv_,res_m),
                             Nivel_Morosidad=nm,Estatus=est_,Fecha_Baja=pd.to_datetime(fb) if fb else None)
                         guardar(upd); st.success("Actualizado.")

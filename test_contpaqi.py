@@ -90,12 +90,28 @@ def test_usa_saltos_de_linea_estilo_windows():
 @pytest.mark.parametrize("tipo,esperado", [
     ("Inicial", "POLIZA DE APERTURA"),
     ("Parcialidad (mensual)", "POLIZA PARCIALIDADES"),
-    ("Comisión por apertura", "POLIZA COMISIÓN POR APERTURA"),
+    ("Comisión por apertura", "POLIZA COMISION POR APERTURA"),
 ])
 def test_concepto_de_poliza_segun_tipo(tipo, esperado):
     df = pd.DataFrame([{"Cuenta": "11800000546000900", "Concepto": "x", "Cargo": 1.0, "Abono": 0, "Descripcion": "d"}])
-    out = poliza_txt_contpaqi(df, tipo, pd.Timestamp("2026-07-31"), 1).decode("latin-1")
+    out = poliza_txt_contpaqi(df, tipo, pd.Timestamp("2026-07-31"), 1).decode("ascii")
     assert esperado in out.split("\r\n")[0]
+
+
+def test_ascii_safe_default_sin_acentos():
+    df = pd.DataFrame([{
+        "Cuenta": "42001000504000400",
+        "Concepto": "Gasto comisión apertura",
+        "Cargo": 6077.59,
+        "Abono": 0.0,
+        "Descripcion": "GASTO POR COMISIÓN APERTURA Com 0504-0004",
+    }])
+    out = poliza_txt_contpaqi(df, "Comisión por apertura", pd.Timestamp("2026-01-01"), 3333333)
+    assert all(b < 128 for b in out)
+    lineas = out.decode("ascii").split("\r\n")
+    assert len(lineas[0]) == 185
+    assert len(lineas[1]) == 272
+    assert _PAT_UUID.match(lineas[1][226:262])
 
 
 def test_reconstruye_archivo_real_completo():
@@ -120,6 +136,7 @@ def test_reconstruye_archivo_real_completo():
         generado = poliza_txt_contpaqi(
             df_vacio, concepto, pd.Timestamp(fecha), numero,
             generador_uuid=lambda: "X" * 36,
+            ascii_safe=False,
         ).decode("latin-1").split("\r\n")[0]
         assert generado == _PAT_UUID.sub("X" * 36, real)
 
@@ -139,5 +156,6 @@ def test_reconstruye_archivo_real_completo():
         generado = poliza_txt_contpaqi(
             df, "Inicial", pd.Timestamp(fecha), 1,
             generador_uuid=lambda: "X" * 36,
+            ascii_safe=False,
         ).decode("latin-1").split("\r\n")[1]
         assert generado == _PAT_UUID.sub("X" * 36, real), f"no coincide:\nreal: {real!r}\ngenerado: {generado!r}"
